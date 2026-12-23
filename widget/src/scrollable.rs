@@ -1074,6 +1074,41 @@ where
                         shell.input_method_mut()
                 {
                     *cursor = *cursor - translation;
+
+                    // The on-screen keyboard takes a part of the window when it
+                    // opens. Keep the cursor of the focused field in view.
+                    if matches!(
+                        event,
+                        Event::Window(window::Event::RedrawRequested(_))
+                    ) && bounds.height < state.viewport_height
+                    {
+                        let range =
+                            state.range(self.direction, bounds, content_bounds);
+                        let y = reveal(*cursor, bounds, range);
+
+                        if y != range.offset.y {
+                            state.kinetic.stop();
+                            state.set_offset(
+                                Vector::new(range.offset.x, y),
+                                self.direction,
+                            );
+                            let _ = notify_scroll(
+                                state,
+                                &self.on_scroll,
+                                bounds,
+                                content_bounds,
+                                shell,
+                            );
+                            shell.request_redraw();
+                        }
+                    }
+                }
+
+                if matches!(
+                    event,
+                    Event::Window(window::Event::RedrawRequested(_))
+                ) {
+                    state.viewport_height = bounds.height;
                 }
             };
 
@@ -2127,6 +2162,25 @@ struct State {
     is_scrollbar_visible: bool,
     kinetic: Kinetic,
     suppress_touch_hover: bool,
+    /// The height when the last frame was drawn.
+    viewport_height: f32,
+}
+
+/// Returns the vertical offset at which `cursor` is inside `bounds` with some room.
+fn reveal(cursor: Rectangle, bounds: Rectangle, range: kinetic::Range) -> f32 {
+    const ROOM: f32 = 24.0;
+
+    let below = cursor.y + cursor.height + ROOM - (bounds.y + bounds.height);
+    let above = bounds.y + ROOM - cursor.y;
+
+    let y = if below > 0.0 {
+        range.offset.y + below
+    } else if above > 0.0 {
+        range.offset.y - above
+    } else {
+        range.offset.y
+    };
+    y.clamp(0.0, range.max.y.max(0.0))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2153,6 +2207,7 @@ impl Default for State {
             is_scrollbar_visible: true,
             kinetic: Kinetic::default(),
             suppress_touch_hover: false,
+            viewport_height: 0.0,
         }
     }
 }
@@ -3002,5 +3057,27 @@ pub fn default(theme: &Theme, status: Status) -> Style {
                 auto_scroll,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_covered_cursor_is_scrolled_into_view() {
+        let bounds =
+            Rectangle::new(Point::new(0.0, 50.0), Size::new(100.0, 300.0));
+        let range = kinetic::Range {
+            offset: Vector::new(0.0, 100.0),
+            max: Vector::new(0.0, 500.0),
+        };
+        let cursor =
+            |y| Rectangle::new(Point::new(10.0, y), Size::new(1.0, 20.0));
+
+        assert_eq!(reveal(cursor(200.0), bounds, range), 100.0);
+        assert_eq!(reveal(cursor(500.0), bounds, range), 294.0);
+        assert_eq!(reveal(cursor(2000.0), bounds, range), 500.0);
+        assert_eq!(reveal(cursor(20.0), bounds, range), 46.0);
     }
 }
