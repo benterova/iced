@@ -170,6 +170,21 @@ impl Compositor {
             adapter = instance.request_adapter(&adapter_options).await.ok();
         }
 
+        // The ids of the compositor's device are those of the PCI bus, which phones and
+        // tablets do not have. Ask the instance that is there already, before the GL
+        // drivers are loaded for a second one: that costs time and memory at every start.
+        // A software renderer is only better than nothing, so GL is tried before it.
+        if adapter.is_none() && std::env::var_os("WGPU_ADAPTER_NAME").is_none()
+        {
+            adapter = instance
+                .request_adapter(&adapter_options)
+                .await
+                .ok()
+                .filter(|adapter| {
+                    adapter.get_info().device_type != wgpu::DeviceType::Cpu
+                });
+        }
+
         let adapter = match adapter {
             Some(adapter) => adapter,
             None => {
