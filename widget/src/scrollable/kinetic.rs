@@ -38,6 +38,8 @@ struct Touch {
     is_dragging: bool,
     /// The content is at its end that way: a parent may take the finger first.
     has_yielded: bool,
+    /// The finger stopped a moving list, and must not press anything.
+    has_caught: bool,
     samples: Vec<(Instant, Point)>,
 }
 
@@ -83,8 +85,9 @@ impl Kinetic {
             finger,
             start: position,
             last: position,
-            is_dragging: caught,
+            is_dragging: false,
             has_yielded: false,
+            has_caught: caught,
             samples: vec![(now, position)],
         });
 
@@ -118,7 +121,9 @@ impl Kinetic {
                 (y, travel.y, range.offset.y, range.max.y)
             };
 
-            if max <= 0.0 || distance <= TOUCH_SLOP {
+            let slop = if touch.has_caught { 2.0 } else { TOUCH_SLOP };
+
+            if max <= 0.0 || distance <= slop {
                 return Moved::Ignored;
             }
             let is_at_end = (travel > 0.0 && offset <= 0.0)
@@ -147,6 +152,9 @@ impl Kinetic {
 
         if touch.is_dragging {
             self.velocity = touch.velocity(now);
+        }
+        if touch.is_dragging || touch.has_caught {
+            // A pull that was caught has to go back as well.
             self.last_frame = Some(now);
         }
         touch.is_dragging
@@ -154,7 +162,11 @@ impl Kinetic {
 
     /// Gives the finger up, without a fling: something else took the gesture.
     pub fn cancel(&mut self) {
-        if self.touch.take().is_some_and(|touch| touch.is_dragging) {
+        if self
+            .touch
+            .take()
+            .is_some_and(|touch| touch.is_dragging || touch.has_caught)
+        {
             self.last_frame = Some(Instant::now());
         }
     }
@@ -203,6 +215,13 @@ impl Kinetic {
     /// Whether [`frame`](Self::frame) wants to be called for the next frame.
     pub fn is_animating(&self) -> bool {
         self.last_frame.is_some() && !self.is_dragging()
+    }
+
+    /// Whether this finger stopped a moving list and has not scrolled since.
+    pub fn is_caught_by(&self, finger: Finger) -> bool {
+        self.touch.as_ref().is_some_and(|touch| {
+            touch.has_caught && !touch.is_dragging && touch.finger == finger
+        })
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -498,6 +517,28 @@ mod tests {
         let _ = flick(&mut kinetic, start, -10.0);
         assert!(kinetic.press(FINGER, Point::new(5.0, 5.0), at(start, 70)));
         assert!(!kinetic.is_animating());
+        assert!(kinetic.is_caught_by(FINGER));
+
+        // It goes sideways: that is for a parent.
+        assert_eq!(
+            kinetic.moved(
+                FINGER,
+                Point::new(60.0, 5.0),
+                at(start, 80),
+                vertical(100.0, 500.0)
+            ),
+            Moved::Ignored
+        );
+        // The list is followed at once, without a slop.
+        assert_eq!(
+            kinetic.moved(
+                FINGER,
+                Point::new(5.0, 9.0),
+                at(start, 90),
+                vertical(100.0, 500.0)
+            ),
+            Moved::Started
+        );
         assert!(kinetic.is_dragging());
     }
 

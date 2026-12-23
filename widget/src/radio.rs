@@ -282,11 +282,11 @@ where
     Renderer: text::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<widget::text::State<Renderer::Paragraph>>()
+        tree::Tag::of::<State<Renderer::Paragraph>>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(widget::text::State::<Renderer::Paragraph>::default())
+        tree::State::new(State::<Renderer::Paragraph>::default())
     }
 
     fn size(&self) -> Size<Length> {
@@ -307,12 +307,11 @@ where
             self.spacing,
             |_| layout::Node::new(Size::new(self.size, self.size)),
             |limits| {
-                let state = tree
-                    .state
-                    .downcast_mut::<widget::text::State<Renderer::Paragraph>>();
+                let state =
+                    tree.state.downcast_mut::<State<Renderer::Paragraph>>();
 
                 widget::text::layout(
-                    state,
+                    &mut state.text,
                     renderer,
                     limits,
                     &self.label,
@@ -335,7 +334,7 @@ where
 
     fn update(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -345,14 +344,23 @@ where
         _viewport: &Rectangle,
     ) {
         match event {
-            Event::Touch(touch::Event::FingerPressed { .. })
-                if cursor.is_over(layout.bounds()) =>
-            {
-                // Select when the finger is lifted: it may be about to scroll.
-                shell.capture_event();
+            Event::Touch(event) => {
+                // Act when the finger is lifted: it may be about to scroll.
+                let state =
+                    tree.state.downcast_mut::<State<Renderer::Paragraph>>();
+                let is_over = !shell.is_event_captured()
+                    && cursor.is_over(touch::Press::reach(layout.bounds()));
+
+                match state.press.follow(event, is_over) {
+                    touch::Tap::None => {}
+                    touch::Tap::Pressed => shell.capture_event(),
+                    touch::Tap::Tapped => {
+                        shell.publish(self.on_click.clone());
+                        shell.capture_event();
+                    }
+                }
             }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerLifted { .. }) => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if cursor.is_over(layout.bounds()) {
                     shell.publish(self.on_click.clone());
                     shell.capture_event();
@@ -455,7 +463,7 @@ where
 
         {
             let label_layout = children.next().unwrap();
-            let state: &widget::text::State<Renderer::Paragraph> =
+            let State { text: state, .. }: &State<Renderer::Paragraph> =
                 tree.state.downcast_ref();
 
             crate::text::draw(
@@ -485,6 +493,13 @@ where
     ) -> Element<'a, Message, Theme, Renderer> {
         Element::new(radio)
     }
+}
+
+/// The state of the widget: its label and the finger that is down on it.
+#[derive(Debug, Default)]
+struct State<P: text::Paragraph> {
+    text: widget::text::State<P>,
+    press: touch::Press,
 }
 
 /// The possible status of a [`Radio`] button.

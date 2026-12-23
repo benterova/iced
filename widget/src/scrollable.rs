@@ -786,7 +786,9 @@ where
             Event::Touch(
                 touch::Event::FingerLifted { id, .. }
                 | touch::Event::FingerLost { id, .. },
-            ) if state.kinetic.is_dragged_by(*id) => {
+            ) if state.kinetic.is_dragged_by(*id)
+                || state.kinetic.is_caught_by(*id) =>
+            {
                 let _ = state.kinetic.release(*id, Instant::now());
                 state.suppress_touch_hover = true;
                 shell.capture_event();
