@@ -19,6 +19,10 @@
 //!     ]).into()
 //! }
 //! ```
+mod kinetic;
+
+use kinetic::Kinetic;
+
 use crate::container;
 use crate::core::alignment;
 use crate::core::border::{self, Border};
@@ -260,7 +264,8 @@ where
         let padding = new_padding.into().0;
 
         match &mut self.direction {
-            Direction::Horizontal(scrollbar) | Direction::Vertical(scrollbar) => {
+            Direction::Horizontal(scrollbar)
+            | Direction::Vertical(scrollbar) => {
                 scrollbar.padding = padding;
             }
             Direction::Both {
@@ -389,6 +394,15 @@ impl Direction {
             align(horizontal_alignment, delta.x),
             align(vertical_alignment, delta.y),
         )
+    }
+}
+
+impl Direction {
+    /// Mirrors a point like [`align`](Self::align) mirrors a movement.
+    fn align_point(&self, point: Point) -> Point {
+        let Vector { x, y } = self.align(Vector::new(point.x, point.y));
+
+        Point::new(x, y)
     }
 }
 
@@ -698,6 +712,89 @@ where
             scrollbars.is_mouse_over(cursor);
 
         let last_offsets = (state.offset_x, state.offset_y);
+        let last_overscroll = state.kinetic.overscroll(bounds.size());
+
+        match event {
+            Event::Window(window::Event::RedrawRequested(now))
+                if state.kinetic.is_animating() =>
+            {
+                let range = state.range(self.direction, bounds, content_bounds);
+
+                if let Some(offset) = state.kinetic.frame(*now, range) {
+                    state.set_offset(offset, self.direction);
+
+                    let _ = notify_scroll(
+                        state,
+                        &self.on_scroll,
+                        bounds,
+                        content_bounds,
+                        shell,
+                    );
+                }
+                if state.kinetic.is_animating() {
+                    shell.request_redraw();
+                }
+            }
+            Event::Mouse(
+                mouse::Event::WheelScrolled { .. }
+                | mouse::Event::ButtonPressed(_),
+            ) => {
+                state.kinetic.stop();
+            }
+            // A finger that catches a moving list only stops it.
+            Event::Touch(touch::Event::FingerPressed { id, position })
+                if state.kinetic.is_animating()
+                    && cursor_over_scrollable.is_some()
+                    && !shell.is_event_captured() =>
+            {
+                if state.kinetic.press(
+                    *id,
+                    self.direction.align_point(*position),
+                    Instant::now(),
+                ) {
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
+            }
+            // The content does not see the finger that scrolls it.
+            Event::Touch(touch::Event::FingerMoved { id, position })
+                if state.kinetic.is_dragged_by(*id) =>
+            {
+                let range = state.range(self.direction, bounds, content_bounds);
+
+                if let kinetic::Moved::Scrolled(offset) = state.kinetic.moved(
+                    *id,
+                    self.direction.align_point(*position),
+                    Instant::now(),
+                    range,
+                ) {
+                    state.set_offset(offset, self.direction);
+
+                    let _ = notify_scroll(
+                        state,
+                        &self.on_scroll,
+                        bounds,
+                        content_bounds,
+                        shell,
+                    );
+                }
+                shell.capture_event();
+                shell.request_redraw();
+                return;
+            }
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. }
+                | touch::Event::FingerLost { id, .. },
+            ) if state.kinetic.is_dragged_by(*id) => {
+                let _ = state.kinetic.release(*id, Instant::now());
+                state.suppress_touch_hover = true;
+                shell.capture_event();
+                shell.request_redraw();
+                return;
+            }
+            _ => {}
+        }
 
         if let Some(last_scrolled) = state.last_scrolled {
             let clear_transaction = match event {
@@ -716,6 +813,9 @@ where
                 state.last_scrolled = None;
             }
         }
+
+        // Fingers scroll the content; they do not page with the rail of a scrollbar.
+        let is_touch = matches!(event, Event::Touch(_));
 
         let mut update = || {
             if let Some(scroller_grabbed_at) = state.y_scroller_grabbed_at() {
@@ -751,7 +851,14 @@ where
                     }
                     _ => {}
                 }
-            } else if mouse_over_y_scrollbar {
+            } else if mouse_over_y_scrollbar
+                && (!is_touch
+                    || cursor.position().is_some_and(|position| {
+                        scrollbars.y.is_some_and(|scrollbar| {
+                            scrollbar.is_over_scroller(position)
+                        })
+                    }))
+            {
                 match event {
                     Event::Mouse(mouse::Event::ButtonPressed(
                         mouse::Button::Left,
@@ -825,7 +932,14 @@ where
                     }
                     _ => {}
                 }
-            } else if mouse_over_x_scrollbar {
+            } else if mouse_over_x_scrollbar
+                && (!is_touch
+                    || cursor.position().is_some_and(|position| {
+                        scrollbars.x.is_some_and(|scrollbar| {
+                            scrollbar.is_over_scroller(position)
+                        })
+                    }))
+            {
                 match event {
                     Event::Mouse(mouse::Event::ButtonPressed(
                         mouse::Button::Left,
@@ -895,8 +1009,9 @@ where
 
                 let cursor = match cursor_over_scrollable {
                     Some(cursor_position)
-                        if !(mouse_over_x_scrollbar
-                            || mouse_over_y_scrollbar) =>
+                        if is_touch && !state.scrollers_grabbed()
+                            || !(mouse_over_x_scrollbar
+                                || mouse_over_y_scrollbar) =>
                     {
                         mouse::Cursor::Available(cursor_position + translation)
                     }
@@ -905,7 +1020,7 @@ where
 
                 let had_input_method = shell.input_method().is_enabled();
 
-                let mut c_event = match event.clone() {
+                let c_event = match event.clone() {
                     Event::Dnd(dnd::DndEvent::Offer(
                         id,
                         dnd::OfferEvent::Enter {
@@ -933,16 +1048,6 @@ where
                             y: y + translation.y as f64,
                         },
                     )),
-                    Event::Touch(touch::Event::FingerLifted {
-                        id,
-                        position,
-                    }) if matches!(
-                        state.interaction,
-                        Interaction::TouchScrolling(_)
-                    ) =>
-                    {
-                        Event::Touch(touch::Event::FingerLost { id, position })
-                    }
                     e => e,
                 };
                 self.content.as_widget_mut().update(
@@ -986,16 +1091,23 @@ where
                             | touch::Event::FingerLost { .. }
                     )
             ) {
-                if matches!(state.interaction, Interaction::TouchScrolling(_)) {
-                    state.suppress_touch_hover = true;
-                }
                 state.interaction = Interaction::None;
-                state.touch_press_start = None;
+                state.kinetic.cancel();
                 return;
             }
 
-            if let Event::Touch(touch::Event::FingerPressed { .. }) = event {
-                state.touch_press_start = cursor_over_scrollable;
+            // Remember the finger even if it pressed something: once it moves far
+            // enough it scrolls, and whatever it pressed is let go.
+            if let Event::Touch(touch::Event::FingerPressed { id, position }) =
+                event
+                && cursor_over_scrollable.is_some()
+                && !state.scrollers_grabbed()
+            {
+                let _ = state.kinetic.press(
+                    *id,
+                    self.direction.align_point(*position),
+                    Instant::now(),
+                );
             }
 
             if shell.is_event_captured() {
@@ -1074,79 +1186,46 @@ where
                     shell.invalidate_layout();
                     shell.request_redraw();
                 }
-                Event::Touch(event)
-                    if matches!(
-                        state.interaction,
-                        Interaction::TouchScrolling(_)
-                    ) || (!mouse_over_y_scrollbar
-                        && !mouse_over_x_scrollbar) =>
-                {
-                    match event {
-                        touch::Event::FingerPressed { .. } => {
-                            let Some(position) = cursor_over_scrollable else {
-                                return;
-                            };
+                Event::Touch(touch::Event::FingerMoved { id, position }) => {
+                    let range =
+                        state.range(self.direction, bounds, content_bounds);
 
-                            state.interaction =
-                                Interaction::TouchScrolling(position);
-                        }
-                        touch::Event::FingerMoved { .. } => {
-                            let Some(cursor_position) = cursor.position()
-                            else {
-                                return;
-                            };
+                    if state.kinetic.moved(
+                        *id,
+                        self.direction.align_point(*position),
+                        Instant::now(),
+                        range,
+                    ) == kinetic::Moved::Started
+                    {
+                        let translation = state.translation(
+                            self.direction,
+                            bounds,
+                            content_bounds,
+                        );
 
-                            if !matches!(
-                                state.interaction,
-                                Interaction::TouchScrolling(_)
-                            ) {
-                                let Some(start) = state.touch_press_start
-                                else {
-                                    return;
-                                };
-                                if start.distance(cursor_position)
-                                    < crate::DRAG_DEADBAND_DISTANCE
-                                {
-                                    return;
-                                }
-                                state.interaction =
-                                    Interaction::TouchScrolling(start);
-                            }
-
-                            let Interaction::TouchScrolling(
-                                scroll_box_touched_at,
-                            ) = state.interaction
-                            else {
-                                return;
-                            };
-
-                            let delta = Vector::new(
-                                scroll_box_touched_at.x - cursor_position.x,
-                                scroll_box_touched_at.y - cursor_position.y,
-                            );
-
-                            state.scroll(
-                                self.direction.align(delta),
-                                bounds,
-                                content_bounds,
-                            );
-
-                            state.interaction =
-                                Interaction::TouchScrolling(cursor_position);
-
-                            // TODO: bubble up touch movements if not consumed.
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
-                        }
-                        _ => {}
+                        self.content.as_widget_mut().update(
+                            &mut tree.children[0],
+                            &Event::Touch(touch::Event::FingerLost {
+                                id: *id,
+                                position: *position,
+                            }),
+                            content.with_virtual_offset(
+                                translation + layout.virtual_offset(),
+                            ),
+                            mouse::Cursor::Unavailable,
+                            renderer,
+                            clipboard,
+                            shell,
+                            &Rectangle {
+                                y: bounds.y + translation.y,
+                                x: bounds.x + translation.x,
+                                ..bounds
+                            },
+                        );
+                        state.suppress_touch_hover = true;
+                        shell.capture_event();
+                        shell.request_redraw();
                     }
-
-                    shell.capture_event();
                 }
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     if let Interaction::AutoScrolling {
@@ -1298,6 +1377,7 @@ where
         }
 
         if last_offsets != (state.offset_x, state.offset_y)
+            || last_overscroll != state.kinetic.overscroll(bounds.size())
             || self
                 .last_status
                 .is_some_and(|last_status| last_status != status)
@@ -1337,12 +1417,7 @@ where
             state.translation(self.direction, bounds, content_bounds);
 
         let cursor = match cursor_over_scrollable {
-            _ if state.suppress_touch_hover
-                || matches!(
-                    state.interaction,
-                    Interaction::TouchScrolling(_)
-                ) =>
-            {
+            _ if state.suppress_touch_hover || state.kinetic.is_dragging() => {
                 mouse::Cursor::Unavailable
             }
             Some(cursor_position)
@@ -1520,12 +1595,7 @@ where
             state.translation(self.direction, bounds, content_bounds);
 
         let cursor = match cursor_over_scrollable {
-            _ if state.suppress_touch_hover
-                || matches!(
-                    state.interaction,
-                    Interaction::TouchScrolling(_)
-                ) =>
-            {
+            _ if state.suppress_touch_hover || state.kinetic.is_dragging() => {
                 cursor.levitate() + translation
             }
             Some(cursor_position)
@@ -2044,7 +2114,7 @@ fn notify_viewport<Message>(
     true
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct State {
     offset_y: Offset,
     offset_x: Offset,
@@ -2053,7 +2123,7 @@ struct State {
     last_notified: Option<Viewport>,
     last_scrolled: Option<Instant>,
     is_scrollbar_visible: bool,
-    touch_press_start: Option<Point>,
+    kinetic: Kinetic,
     suppress_touch_hover: bool,
 }
 
@@ -2062,7 +2132,6 @@ enum Interaction {
     None,
     YScrollerGrabbed(f32),
     XScrollerGrabbed(f32),
-    TouchScrolling(Point),
     AutoScrolling {
         origin: Point,
         current: Point,
@@ -2080,7 +2149,7 @@ impl Default for State {
             last_notified: None,
             last_scrolled: None,
             is_scrollbar_visible: true,
-            touch_press_start: None,
+            kinetic: Kinetic::default(),
             suppress_touch_hover: false,
         }
     }
@@ -2244,6 +2313,8 @@ impl State {
     }
 
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
+        self.kinetic.stop();
+
         if let Some(x) = offset.x {
             self.offset_x = Offset::Relative(x.clamp(0.0, 1.0));
         }
@@ -2254,6 +2325,17 @@ impl State {
     }
 
     fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
+        // Programs that keep two lists in step send back the offset they were told.
+        if offset
+            .x
+            .is_some_and(|x| self.offset_x != Offset::Absolute(x))
+            || offset
+                .y
+                .is_some_and(|y| self.offset_y != Offset::Absolute(y))
+        {
+            self.kinetic.stop();
+        }
+
         if let Some(x) = offset.x {
             self.offset_x = Offset::Absolute(x.max(0.0));
         }
@@ -2271,6 +2353,52 @@ impl State {
         content_bounds: Rectangle,
     ) {
         self.scroll(Vector::new(offset.x, offset.y), bounds, content_bounds);
+    }
+
+    /// The offsets and their limits, for scrolling with a finger.
+    fn range(
+        &self,
+        direction: Direction,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) -> kinetic::Range {
+        let axis = |is_enabled: bool, offset: Offset, viewport, content| {
+            if is_enabled {
+                (
+                    offset.absolute(viewport, content),
+                    (content - viewport).max(0.0),
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        let (x, max_x) = axis(
+            direction.horizontal().is_some(),
+            self.offset_x,
+            bounds.width,
+            content_bounds.width,
+        );
+        let (y, max_y) = axis(
+            direction.vertical().is_some(),
+            self.offset_y,
+            bounds.height,
+            content_bounds.height,
+        );
+
+        kinetic::Range {
+            offset: Vector::new(x, y),
+            max: Vector::new(max_x, max_y),
+        }
+    }
+
+    /// Moves to an offset within the limits of [`range`](Self::range).
+    fn set_offset(&mut self, offset: Vector, direction: Direction) {
+        if direction.horizontal().is_some() {
+            self.offset_x = Offset::Absolute(offset.x);
+        }
+        if direction.vertical().is_some() {
+            self.offset_y = Offset::Absolute(offset.y);
+        }
     }
 
     /// Unsnaps the current scroll position, if snapped, given the bounds of the
@@ -2292,6 +2420,9 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) -> Vector {
+        let overscroll =
+            direction.align(self.kinetic.overscroll(bounds.size()));
+
         Vector::new(
             if let Some(horizontal) = direction.horizontal() {
                 self.offset_x
@@ -2301,6 +2432,7 @@ impl State {
                         horizontal.alignment,
                     )
                     .round()
+                    + overscroll.x
             } else {
                 0.0
             },
@@ -2312,6 +2444,7 @@ impl State {
                         vertical.alignment,
                     )
                     .round()
+                    + overscroll.y
             } else {
                 0.0
             },
@@ -2386,7 +2519,8 @@ impl Scrollbars {
 
             // The padding is purely visual: it shrinks the top and bottom of the
             // scrollbar without affecting the layout
-            let scrollbar_height = (bounds.height - x_scrollbar_height - 2.0 * padding).max(0.0);
+            let scrollbar_height =
+                (bounds.height - x_scrollbar_height - 2.0 * padding).max(0.0);
 
             // Total bounds of the scrollbar + margin + scroller width
             let total_scrollbar_bounds = Rectangle {
@@ -2462,7 +2596,8 @@ impl Scrollbars {
 
             // The padding is purely visual: it shrinks the left and right ends of
             // the scrollbar without affecting the layout
-            let scrollbar_width = (bounds.width - scrollbar_y_width - 2.0 * padding).max(0.0);
+            let scrollbar_width =
+                (bounds.width - scrollbar_y_width - 2.0 * padding).max(0.0);
 
             // Total bounds of the scrollbar + margin + scroller width
             let total_scrollbar_bounds = Rectangle {
@@ -2602,6 +2737,15 @@ pub(super) mod internals {
         /// Returns whether the mouse is over the scrollbar or not.
         pub fn is_mouse_over(&self, cursor_position: Point) -> bool {
             self.total_bounds.contains(cursor_position)
+        }
+
+        /// Returns whether a finger hits the scroller. It is easy to miss by a few pixels.
+        pub fn is_over_scroller(&self, position: Point) -> bool {
+            const REACH: f32 = 8.0;
+
+            self.scroller.is_some_and(|scroller| {
+                scroller.bounds.expand(REACH).contains(position)
+            })
         }
 
         /// Returns the y-axis scrolled percentage from the cursor position.
