@@ -1426,7 +1426,15 @@ async fn run_instance<P>(
                             true
                         }
                     });
-                    window.gestures.filter(&mut window_events);
+                    #[cfg(wayland_platform)]
+                    let is_grabbed = window
+                        .raw
+                        .cast_ref::<platform_specific::wayland::winit_window::SctkWinitWindow>()
+                        .is_none()
+                        && platform_specific::wayland::event_loop::popup::is_touch_grabbed();
+                    #[cfg(not(wayland_platform))]
+                    let is_grabbed = false;
+                    window.gestures.filter(&mut window_events, is_grabbed);
                     #[cfg(wayland_platform)]
                     window_events.push(core::Event::PlatformSpecific(
                         core::event::PlatformSpecific::Wayland(

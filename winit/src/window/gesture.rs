@@ -34,8 +34,24 @@ struct Touch {
 }
 
 impl Gestures {
-    /// Removes the events of a finger whose long press was answered.
-    pub fn filter(&mut self, events: &mut Vec<Event>) {
+    /// Removes the events of a finger whose long press was answered, and of one that
+    /// is put down while something else has a grab.
+    pub fn filter(&mut self, events: &mut Vec<Event>, is_grabbed: bool) {
+        if is_grabbed
+            && let Some(id) = events.iter().find_map(|event| match event {
+                Event::Touch(touch::Event::FingerPressed { id, .. }) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+        {
+            events.retain(|event| !matches!(event, Event::Touch(_)));
+            self.dropped = Some(id);
+            self.touch = None;
+            self.fingers = 0;
+            return;
+        }
+
         let Some(dropped) = self.dropped else {
             return;
         };
@@ -295,11 +311,11 @@ mod tests {
         assert!(gestures.take_finger().is_some());
 
         let mut events = vec![moved(9.0, 9.0), up(9.0, 9.0), lost()];
-        gestures.filter(&mut events);
+        gestures.filter(&mut events, false);
         assert!(events.is_empty());
 
         let mut events = vec![lost(), down(1.0, 1.0), up(1.0, 1.0)];
-        gestures.filter(&mut events);
+        gestures.filter(&mut events, false);
         assert_eq!(events.len(), 2);
         assert_eq!(
             gestures.follow(
@@ -310,6 +326,23 @@ mod tests {
             ),
             Some(Point::new(1.0, 1.0))
         );
+    }
+
+    #[test]
+    fn a_finger_beside_a_menu_reaches_nothing() {
+        let mut gestures = Gestures::default();
+        let mut events = vec![down(0.0, 0.0)];
+        gestures.filter(&mut events, true);
+        assert!(events.is_empty());
+
+        // The menu is closed by now, but it is still the same finger.
+        let mut events = vec![moved(1.0, 0.0), up(1.0, 0.0), lost()];
+        gestures.filter(&mut events, false);
+        assert!(events.is_empty());
+
+        let mut events = vec![down(0.0, 0.0)];
+        gestures.filter(&mut events, false);
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

@@ -3,7 +3,8 @@
 use crate::{
     event_loop::state::FrameStatus,
     platform_specific::wayland::{
-        event_loop::state::SctkState, sctk_event::SctkEvent,
+        event_loop::{popup, state::SctkState},
+        sctk_event::SctkEvent,
     },
 };
 use cctk::sctk::{
@@ -38,14 +39,31 @@ impl TouchHandler for SctkState {
         };
 
         _ = my_seat.last_touch_down.replace((time, id, serial));
+        let seat_id = my_seat.seat.clone();
 
         let id = touch::Finger(id as u64);
         let position = Point::new(position.0 as f32, position.1 as f32);
+
+        // The compositor dismisses a menu for a click beside it, but not for a finger
+        // on a window of the same program.
+        if self
+            .windows
+            .iter()
+            .any(|w| w.wl_surface(&self.connection) == surface)
+            && let Some(popup) = self
+                .popmgr
+                .root_grab()
+                .map(|popup| popup.popup.wl_surface().clone())
+        {
+            popup::dismissed_by_touch();
+            self.dismiss_popup(&popup);
+        }
+
         _ = self.touch_points.insert(id, (surface.clone(), position));
         self.sctk_events.push(SctkEvent::TouchEvent {
             variant: touch::Event::FingerPressed { id, position },
             touch_id: touch.clone(),
-            seat_id: my_seat.seat.clone(),
+            seat_id,
             surface,
         });
     }
@@ -66,7 +84,7 @@ impl TouchHandler for SctkState {
         };
 
         let id = touch::Finger(id as u64);
-        if let Some((surface, position)) = self.touch_points.get(&id).cloned() {
+        if let Some((surface, position)) = self.touch_points.remove(&id) {
             self.sctk_events.push(SctkEvent::TouchEvent {
                 variant: touch::Event::FingerLifted { id, position },
                 touch_id: touch.clone(),

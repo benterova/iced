@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use cctk::sctk::shell::xdg::popup::PopupConfigure;
 use cctk::sctk::shell::xdg::popup::Popup;
 use iced_runtime::{platform_specific, core::window::Id};
@@ -8,6 +9,35 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 
 use crate::event_loop::state::Common;
 use crate::event_loop::state::SctkPopupData;
+
+/// Whether a popup with a grab is open, and when a finger last dismissed one.
+///
+/// A finger that touches a window beside its menu only closes the menu. Windows get
+/// their touches from winit and popups live here, on another thread.
+static TOUCH_GRAB: Mutex<TouchGrab> = Mutex::new(TouchGrab {
+    is_open: false,
+    dismissed: None,
+});
+
+struct TouchGrab {
+    is_open: bool,
+    dismissed: Option<Instant>,
+}
+
+/// Whether a finger that touches a window now belongs to an open menu.
+pub(crate) fn is_touch_grabbed() -> bool {
+    let grab = TOUCH_GRAB.lock().unwrap();
+
+    // The menu may be gone already when the window hears of the same touch.
+    grab.is_open
+        || grab
+            .dismissed
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(100))
+}
+
+pub(crate) fn dismissed_by_touch() {
+    TOUCH_GRAB.lock().unwrap().dismissed = Some(Instant::now());
+}
 
 #[derive(Debug, Default)]
 pub struct PopupManager {
@@ -92,7 +122,14 @@ impl PopupManager {
             .find_map(|c| c.into_iter().find(|p| p.data.grab))
     }
 
+    fn update_touch_grab(&self) {
+        TOUCH_GRAB.lock().unwrap().is_open = self.root_grab().is_some();
+    }
+
     pub(crate) fn push(&mut self, popup: SctkPopup) {
+        if popup.data.grab {
+            TOUCH_GRAB.lock().unwrap().is_open = true;
+        }
         if let Some((chain, _pos)) =
             self.chain_for_popup_mut(popup.data.parent.wl_surface())
         {
@@ -110,7 +147,7 @@ impl PopupManager {
     pub(crate) fn remove(
         &mut self,
         popup: &WlSurface,
-    ) -> Option<impl Iterator<Item = SctkPopup>> {
+    ) -> Option<std::vec::IntoIter<SctkPopup>> {
         // must perform cleanup so that the popups are dropped in the correct order
         let ret = if let Some((chain, mut pos)) =
             self.chain_for_popup_mut(popup)
@@ -124,25 +161,27 @@ impl PopupManager {
                 }
             }
 
-            Some(chain.drain(pos..).rev())
+            Some(chain.drain(pos..).rev().collect::<Vec<_>>().into_iter())
         } else {
             None
         };
 
+        self.update_touch_grab();
         return ret;
     }
 
     pub(crate) fn remove_ignore_children(
         &mut self,
         popup: &WlSurface,
-    ) -> Option<impl Iterator<Item = SctkPopup>> {
+    ) -> Option<std::vec::IntoIter<SctkPopup>> {
         // must perform cleanup so that the popups are dropped in the correct order
         let ret = if let Some((chain, pos)) = self.chain_for_popup_mut(popup) {
-            Some(chain.drain(pos..).rev())
+            Some(chain.drain(pos..).rev().collect::<Vec<_>>().into_iter())
         } else {
             None
         };
 
+        self.update_touch_grab();
         return ret;
     }
 }

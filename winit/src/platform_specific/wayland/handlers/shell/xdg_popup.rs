@@ -4,7 +4,8 @@ use crate::platform_specific::wayland::{
     sctk_event::{PopupEventVariant, SctkEvent},
 };
 use cctk::sctk::{
-    delegate_xdg_popup, reexports::client::Proxy,
+    delegate_xdg_popup,
+    reexports::client::{Proxy, protocol::wl_surface::WlSurface},
     shell::xdg::popup::PopupHandler,
 };
 use winit::dpi::LogicalSize;
@@ -54,7 +55,15 @@ impl PopupHandler for SctkState {
         _qh: &cctk::sctk::reexports::client::QueueHandle<Self>,
         popup: &cctk::sctk::shell::xdg::popup::Popup,
     ) {
-        let Some(to_destroy) = self.popmgr.remove(popup.wl_surface()) else {
+        self.dismiss_popup(popup.wl_surface());
+    }
+}
+delegate_xdg_popup!(SctkState);
+
+impl SctkState {
+    /// Closes a popup and its children, and tells the program about it.
+    pub(crate) fn dismiss_popup(&mut self, popup: &WlSurface) {
+        let Some(to_destroy) = self.popmgr.remove(popup) else {
             return;
         };
 
@@ -79,4 +88,3 @@ impl PopupHandler for SctkState {
         }
     }
 }
-delegate_xdg_popup!(SctkState);
