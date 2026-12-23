@@ -20,6 +20,7 @@ where
     viewport: Viewport,
     surface_version: u64,
     cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
+    finger_left: bool,
     modifiers: winit::keyboard::ModifiersState,
     theme: Option<P::Theme>,
     theme_mode: theme::Mode,
@@ -78,6 +79,7 @@ where
             viewport,
             surface_version: 0,
             cursor_position: None,
+            finger_left: false,
             modifiers: winit::keyboard::ModifiersState::default(),
             theme,
             theme_mode,
@@ -137,6 +139,18 @@ where
             })
             .map(mouse::Cursor::Available)
             .unwrap_or(mouse::Cursor::Unavailable)
+    }
+
+    /// Forgets the cursor position if it came from a finger that has been lifted.
+    ///
+    /// Call this once the user interface has seen the events: a widget needs the
+    /// position to tell whether the finger was lifted over it. Without this it
+    /// would stay hovered until the next touch.
+    ///
+    /// Returns `true` if the position was cleared.
+    pub(crate) fn release_finger(&mut self) -> bool {
+        std::mem::take(&mut self.finger_left)
+            && self.cursor_position.take().is_some()
     }
 
     pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
@@ -201,10 +215,18 @@ where
             }
             WindowEvent::PointerEntered { position, .. } => {
                 self.cursor_position = Some(*position);
+                self.finger_left = false;
             }
             WindowEvent::PointerMoved { position, .. }
             | WindowEvent::PointerButton { position, .. } => {
                 self.cursor_position = Some(*position);
+                self.finger_left = false;
+            }
+            WindowEvent::PointerLeft {
+                kind: PointerKind::Touch(_),
+                ..
+            } => {
+                self.finger_left = true;
             }
             WindowEvent::PointerLeft {
                 kind: PointerKind::Mouse,
