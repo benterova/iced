@@ -171,18 +171,26 @@ impl Compositor {
         }
 
         // The ids of the compositor's device are those of the PCI bus, which phones and
-        // tablets do not have. Ask the instance that is there already, before the GL
-        // drivers are loaded for a second one: that costs time and memory at every start.
-        // A software renderer is only better than nothing, so GL is tried before it.
+        // tablets do not have. If there is exactly one GPU, there is nothing to choose: take
+        // it before the GL drivers are loaded for a second instance. A software renderer
+        // does not count, GL may be better.
         if adapter.is_none() && std::env::var_os("WGPU_ADAPTER_NAME").is_none()
         {
-            adapter = instance
-                .request_adapter(&adapter_options)
+            let mut gpus: Vec<_> = instance
+                .enumerate_adapters(non_gl_backends)
                 .await
-                .ok()
+                .into_iter()
                 .filter(|adapter| {
                     adapter.get_info().device_type != wgpu::DeviceType::Cpu
+                })
+                .collect();
+            if gpus.len() == 1 {
+                adapter = gpus.pop().filter(|adapter| {
+                    compatible_surface.as_ref().is_none_or(|surface| {
+                        adapter.is_surface_supported(surface)
+                    })
                 });
+            }
         }
 
         let adapter = match adapter {
