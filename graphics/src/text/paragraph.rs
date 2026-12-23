@@ -500,6 +500,16 @@ impl PartialEq for Internal {
             && self.bounds == other.bounds
             && self.min_bounds == other.min_bounds
             && self.buffer.metrics() == other.buffer.metrics()
+            // Texts of the same size, such as "Tab 5" and "Tab 7", are not the same.
+            && self.buffer.lines.len() == other.buffer.lines.len()
+            && self
+                .buffer
+                .lines
+                .iter()
+                .zip(&other.buffer.lines)
+                .all(|(a, b)| {
+                    a.text() == b.text() && a.attrs_list() == b.attrs_list()
+                })
     }
 }
 
