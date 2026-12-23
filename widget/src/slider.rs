@@ -430,11 +430,61 @@ where
                 }
             };
 
+            // The rail is thin and a finger is not.
+            let touch_bounds = {
+                let bounds = layout.bounds();
+                let reach = ((TOUCH_HEIGHT - bounds.height) / 2.0).max(0.0);
+
+                Rectangle {
+                    y: bounds.y - reach,
+                    height: bounds.height + 2.0 * reach,
+                    ..bounds
+                }
+            };
+
             match &event {
+                // A finger that lands on the slider may be scrolling the page. Wait
+                // until it moves sideways, or is lifted without having moved.
+                Event::Touch(touch::Event::FingerPressed { id, .. }) => {
+                    if let Some(position) = cursor.position_over(touch_bounds) {
+                        state.touched = Some((*id, position));
+                        shell.capture_event();
+                    }
+                }
+                Event::Touch(touch::Event::FingerMoved { id, .. })
+                    if state
+                        .touched
+                        .is_some_and(|(finger, _)| finger == *id)
+                        && !state.is_dragging =>
+                {
+                    if let Some((_, start)) = state.touched
+                        && let Some(position) = cursor.land().position()
+                        && (position.x - start.x).abs() > TOUCH_SLOP
+                        && (position.x - start.x).abs()
+                            >= (position.y - start.y).abs()
+                    {
+                        state.is_dragging = true;
+                        let _ = locate(position).map(change);
+                        shell.capture_event();
+                    }
+                }
+                Event::Touch(touch::Event::FingerLifted { .. })
+                    if state.touched.is_some() && !state.is_dragging =>
+                {
+                    state.touched = None;
+
+                    if let Some(position) = cursor.position_over(touch_bounds) {
+                        let _ = locate(position).map(change);
+
+                        if let Some(on_release) = self.on_release.clone() {
+                            shell.publish(on_release);
+                        }
+                        shell.capture_event();
+                    }
+                }
                 Event::Mouse(mouse::Event::ButtonPressed(
                     mouse::Button::Left,
-                ))
-                | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                )) => {
                     if let Some(cursor_position) =
                         cursor.position_over(layout.bounds())
                     {
@@ -456,6 +506,8 @@ where
                 | Event::Mouse(mouse::Event::CursorEntered)
                 | Event::Touch(touch::Event::FingerLifted { .. })
                 | Event::Touch(touch::Event::FingerLost { .. }) => {
+                    state.touched = None;
+
                     if state.is_dragging {
                         if let Some(on_release) = self.on_release.clone() {
                             shell.publish(on_release);
@@ -795,11 +847,17 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     is_dragging: bool,
+    touched: Option<(touch::Finger, Point)>,
     keyboard_modifiers: keyboard::Modifiers,
 }
+
+/// How far a finger moves sideways before it drags the handle.
+const TOUCH_SLOP: f32 = 6.0;
+/// The height in which a finger hits the slider.
+const TOUCH_HEIGHT: f32 = 40.0;
 
 /// The possible status of a [`Slider`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

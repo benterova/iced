@@ -691,4 +691,31 @@ impl State {
             } => *has_layout_changed,
         }
     }
+
+    /// Combines the states of two successive updates of the same [`UserInterface`].
+    pub fn merge(self, later: Self) -> Self {
+        let (
+            State::Updated {
+                redraw_request: first_request,
+                has_layout_changed: first_changed,
+                ..
+            },
+            State::Updated {
+                mouse_interaction,
+                redraw_request,
+                input_method,
+                has_layout_changed,
+            },
+        ) = (self, later)
+        else {
+            return State::Outdated;
+        };
+
+        State::Updated {
+            mouse_interaction,
+            redraw_request: first_request.min(redraw_request),
+            input_method,
+            has_layout_changed: first_changed || has_layout_changed,
+        }
+    }
 }
