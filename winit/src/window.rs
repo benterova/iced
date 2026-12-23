@@ -1,3 +1,4 @@
+pub(crate) mod gesture;
 mod state;
 
 use state::State;
@@ -93,6 +94,7 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                gestures: gesture::Gestures::default(),
                 preedit: None,
                 ime_state: None,
                 prev_dnd_destination_rectangles_count: 0,
@@ -113,15 +115,22 @@ where
     }
 
     pub fn is_idle(&self) -> bool {
-        self.entries
-            .values()
-            .all(|window| window.redraw_at.is_none() && !window.resize_enabled)
+        self.entries.values().all(|window| {
+            window.redraw_at.is_none()
+                && window.gestures.deadline().is_none()
+                && !window.resize_enabled
+        })
     }
 
     pub fn redraw_at(&self) -> Option<Instant> {
         self.entries
             .values()
-            .filter_map(|window| window.redraw_at)
+            .flat_map(|window| {
+                window
+                    .redraw_at
+                    .into_iter()
+                    .chain(window.gestures.deadline())
+            })
             .min()
     }
 
@@ -204,6 +213,7 @@ where
     pub surface_version: u64,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    pub(crate) gestures: gesture::Gestures,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,

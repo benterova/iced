@@ -153,6 +153,11 @@ where
             && self.cursor_position.take().is_some()
     }
 
+    /// Remembers that the finger the cursor position came from has been lifted.
+    pub(crate) fn finger_lifted(&mut self) {
+        self.finger_left = true;
+    }
+
     pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
         self.modifiers
     }

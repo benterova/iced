@@ -718,6 +718,13 @@ impl SctkEvent {
                     w.state.set_logical_cursor_pos(
                         (position.x, position.y).into(),
                     );
+                    if matches!(
+                        variant,
+                        touch::Event::FingerLifted { .. }
+                            | touch::Event::FingerLost { .. }
+                    ) {
+                        w.state.finger_lifted();
+                    }
                 }
                 events.push((id, iced_runtime::core::Event::Touch(variant)))
             }

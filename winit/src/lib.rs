@@ -71,7 +71,7 @@ use crate::runtime::{Action, Task};
 use program::Program;
 #[cfg(feature = "program")]
 pub use program::Program;
-use window::WindowManager;
+use window::{WindowManager, gesture};
 
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -1408,8 +1408,11 @@ async fn run_instance<P>(
 
                 let mut uis_stale = false;
                 let mut resized = false;
+                let now = Instant::now();
                 for (id, window) in window_manager.iter_mut() {
-                    if skip && !window.resize_enabled {
+                    let long_press = window.gestures.long_press(now);
+
+                    if skip && !window.resize_enabled && long_press.is_none() {
                         continue;
                     }
                     let interact_span = debug::interact(id);
@@ -1423,6 +1426,7 @@ async fn run_instance<P>(
                             true
                         }
                     });
+                    window.gestures.filter(&mut window_events);
                     #[cfg(wayland_platform)]
                     window_events.push(core::Event::PlatformSpecific(
                         core::event::PlatformSpecific::Wayland(
@@ -1430,16 +1434,69 @@ async fn run_instance<P>(
                         ),
                     ));
 
-                    let (ui_state, statuses) = user_interfaces
+                    let interface = user_interfaces
                         .get_mut(&id)
-                        .expect("Get user interface")
-                        .update(
-                            &window_events,
-                            window.state.cursor(),
+                        .expect("Get user interface");
+                    let messages_before = messages.len();
+                    let (mut ui_state, statuses) = interface.update(
+                        &window_events,
+                        window.state.cursor(),
+                        &mut window.renderer,
+                        &mut clipboard,
+                        &mut messages,
+                    );
+                    let tap = window.gestures.follow(
+                        &window_events,
+                        &statuses,
+                        messages.len() > messages_before,
+                        now,
+                    );
+
+                    if let Some(position) = tap {
+                        let (state, _) = interface.update(
+                            &gesture::click(
+                                position,
+                                core::mouse::Button::Left,
+                            ),
+                            core::mouse::Cursor::Available(position),
                             &mut window.renderer,
                             &mut clipboard,
                             &mut messages,
                         );
+                        ui_state = ui_state.merge(state);
+                    }
+
+                    if let Some(position) = long_press {
+                        let messages_before = messages.len();
+                        let cursor = core::mouse::Cursor::Available(position);
+                        let (state, statuses) = interface.update(
+                            &gesture::click(
+                                position,
+                                core::mouse::Button::Right,
+                            ),
+                            cursor,
+                            &mut window.renderer,
+                            &mut clipboard,
+                            &mut messages,
+                        );
+                        ui_state = ui_state.merge(state);
+
+                        if (messages.len() > messages_before
+                            || statuses[1..]
+                                .contains(&core::event::Status::Captured))
+                            && let Some(lost) = window.gestures.take_finger()
+                        {
+                            let (state, _) = interface.update(
+                                &[lost],
+                                cursor,
+                                &mut window.renderer,
+                                &mut clipboard,
+                                &mut messages,
+                            );
+                            ui_state = ui_state.merge(state);
+                            window.state.finger_lifted();
+                        }
+                    }
                     let mut needs_redraw =
                         window.state.release_finger() | !messages.is_empty();
                     if let Some(requested_size) =
