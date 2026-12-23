@@ -99,6 +99,8 @@ impl<T: 'static> Proxy<T> {
         self.event_sender
             .unbounded_send(Event::UserEvent(action))
             .expect("Send message to event loop");
+        // The loop may be asleep, for example when a picture was uploaded in the background
+        self.raw.wake_up();
     }
 
     /// Frees an amount of slots for additional messages to be queued in
