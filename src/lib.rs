@@ -654,7 +654,7 @@ pub mod overlay {
 
 pub mod touch {
     //! Listen and react to touch events.
-    pub use crate::core::touch::{Event, Finger};
+    pub use crate::core::touch::{Event, Finger, Held, Hold};
 }
 
 #[allow(hidden_glob_reexports)]

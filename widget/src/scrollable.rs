@@ -19,8 +19,10 @@
 //!     ]).into()
 //! }
 //! ```
+mod drag_over;
 mod kinetic;
 
+use drag_over::DragOver;
 use kinetic::Kinetic;
 
 use crate::container;
@@ -1052,6 +1054,16 @@ where
                     )),
                     e => e,
                 };
+
+                if let Event::Dnd(event) = event {
+                    let range =
+                        state.range(self.direction, bounds, content_bounds);
+
+                    if state.follow_drag(event, bounds, range) {
+                        shell.request_redraw();
+                    }
+                }
+
                 self.content.as_widget_mut().update(
                     &mut tree.children[0],
                     &c_event,
@@ -1076,6 +1088,55 @@ where
                     *cursor = *cursor - translation;
                 }
             };
+
+            if let Event::Window(window::Event::RedrawRequested(now)) = event
+                && state.drag_over.is_some()
+            {
+                let range = state.range(self.direction, bounds, content_bounds);
+
+                if let Some(drag) = &mut state.drag_over
+                    && let Some(offset) =
+                        drag.frame(*now, bounds, range.offset, range.max)
+                {
+                    let drag = *drag;
+                    shell.request_redraw();
+
+                    if offset != range.offset {
+                        state.set_offset(offset, self.direction);
+
+                        // What is dragged rests, but the content moves below it.
+                        let translation = state.translation(
+                            self.direction,
+                            bounds,
+                            content_bounds,
+                        );
+                        let position = drag.position + translation;
+
+                        self.content.as_widget_mut().update(
+                            &mut tree.children[0],
+                            &Event::Dnd(dnd::DndEvent::Offer(
+                                drag.destination,
+                                dnd::OfferEvent::Motion {
+                                    x: position.x as f64,
+                                    y: position.y as f64,
+                                },
+                            )),
+                            content.with_virtual_offset(
+                                translation + layout.virtual_offset(),
+                            ),
+                            mouse::Cursor::Unavailable,
+                            renderer,
+                            clipboard,
+                            shell,
+                            &Rectangle {
+                                y: bounds.y + translation.y,
+                                x: bounds.x + translation.x,
+                                ..bounds
+                            },
+                        );
+                    }
+                }
+            }
 
             if matches!(
                 event,
@@ -2127,6 +2188,7 @@ struct State {
     is_scrollbar_visible: bool,
     kinetic: Kinetic,
     suppress_touch_hover: bool,
+    drag_over: Option<DragOver>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2153,6 +2215,7 @@ impl Default for State {
             is_scrollbar_visible: true,
             kinetic: Kinetic::default(),
             suppress_touch_hover: false,
+            drag_over: None,
         }
     }
 }
@@ -2390,6 +2453,50 @@ impl State {
         kinetic::Range {
             offset: Vector::new(x, y),
             max: Vector::new(max_x, max_y),
+        }
+    }
+
+    /// Follows something that is dragged over the content. Returns `true` when it
+    /// is held where the content scrolls.
+    fn follow_drag<T>(
+        &mut self,
+        event: &dnd::DndEvent<T>,
+        bounds: Rectangle,
+        range: kinetic::Range,
+    ) -> bool {
+        match event {
+            dnd::DndEvent::Offer(
+                destination,
+                dnd::OfferEvent::Enter { x, y, .. }
+                | dnd::OfferEvent::Motion { x, y },
+            ) => {
+                let position = Point::new(*x as f32, *y as f32);
+
+                self.drag_over
+                    .get_or_insert_with(|| {
+                        DragOver::new(*destination, position)
+                    })
+                    .moved(
+                        *destination,
+                        position,
+                        bounds,
+                        range.offset,
+                        range.max,
+                    )
+            }
+            dnd::DndEvent::Offer(
+                _,
+                dnd::OfferEvent::Leave
+                | dnd::OfferEvent::Drop
+                | dnd::OfferEvent::Data { .. },
+            )
+            | dnd::DndEvent::Source(
+                dnd::SourceEvent::Finished | dnd::SourceEvent::Cancelled,
+            ) => {
+                self.drag_over = None;
+                false
+            }
+            _ => false,
         }
     }
 
