@@ -160,6 +160,31 @@ pub fn present(
         .buffer_mut()
         .map_err(|_| compositor::SurfaceError::Lost)?;
 
+    // What changed on the screen. The buffer may be older than the last frame, so
+    // this is not the same as what has to be drawn below.
+    let presented_damage = surface
+        .layer_stack
+        .front()
+        .filter(|_| surface.background_color == background_color)
+        .map_or_else(
+            || vec![to_damage(Rectangle::with_size(physical_size))],
+            |last_layers| {
+                let damage = damage::diff(
+                    last_layers,
+                    renderer.layers(),
+                    |layer| vec![layer.bounds],
+                    Layer::damage,
+                );
+
+                presented_damage(&damage, viewport)
+            },
+        );
+
+    if surface.background_color != background_color {
+        // Older buffers still have the old background everywhere
+        surface.layer_stack.clear();
+    }
+
     let last_layers = {
         let age = buffer.age();
 
@@ -216,7 +241,65 @@ pub fn present(
     }
 
     on_pre_present();
-    buffer.present().map_err(|_| compositor::SurfaceError::Lost)
+    buffer
+        .present_with_damage(&presented_damage)
+        .map_err(|_| compositor::SurfaceError::Lost)
+}
+
+/// Converts damage in logical coordinates to the pixels it touches.
+///
+/// The result is never empty, so that the frame is always a complete commit.
+fn presented_damage(
+    damage: &[Rectangle],
+    viewport: &Viewport,
+) -> Vec<softbuffer::Rect> {
+    let scale_factor = viewport.scale_factor() as f32;
+    let bounds =
+        Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+
+    let damage = damage
+        .iter()
+        .filter_map(|region| (*region * scale_factor).intersection(&bounds))
+        .map(|region| {
+            let x = region.x.floor();
+            let y = region.y.floor();
+
+            Rectangle {
+                x,
+                y,
+                width: (region.x + region.width).ceil().min(bounds.width) - x,
+                height: (region.y + region.height).ceil().min(bounds.height)
+                    - y,
+            }
+        })
+        .collect();
+
+    let damage: Vec<_> = damage::group(damage, bounds)
+        .into_iter()
+        .map(|region| {
+            to_damage(Rectangle {
+                x: region.x as u32,
+                y: region.y as u32,
+                width: region.width as u32,
+                height: region.height as u32,
+            })
+        })
+        .collect();
+
+    if damage.is_empty() {
+        vec![to_damage(Rectangle::with_size(Size::new(1, 1)))]
+    } else {
+        damage
+    }
+}
+
+fn to_damage(region: Rectangle<u32>) -> softbuffer::Rect {
+    softbuffer::Rect {
+        x: region.x,
+        y: region.y,
+        width: NonZeroU32::new(region.width).unwrap_or(NonZeroU32::MIN),
+        height: NonZeroU32::new(region.height).unwrap_or(NonZeroU32::MIN),
+    }
 }
 
 pub fn screenshot(
@@ -265,4 +348,64 @@ pub fn screenshot(
             acc
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn damage_of(regions: &[Rectangle]) -> Vec<(u32, u32, u32, u32)> {
+        let viewport =
+            Viewport::with_physical_size(Size::new(1200, 1920), 1.5);
+
+        presented_damage(regions, &viewport)
+            .into_iter()
+            .map(|rect| (rect.x, rect.y, rect.width.get(), rect.height.get()))
+            .collect()
+    }
+
+    fn region(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn damage_covers_every_pixel_it_touches() {
+        // 16.5 to 31.5 pixels in both directions
+        assert_eq!(
+            damage_of(&[region(11.0, 11.0, 10.0, 10.0)]),
+            [(16, 16, 16, 16)]
+        );
+        // Also when it is thinner than a pixel
+        assert_eq!(damage_of(&[region(11.0, 11.0, 0.5, 0.1)]), [(16, 16, 2, 1)]);
+    }
+
+    #[test]
+    fn damage_stays_inside_of_the_surface() {
+        assert_eq!(
+            damage_of(&[Rectangle::INFINITE]),
+            [(0, 0, 1200, 1920)]
+        );
+        assert_eq!(
+            damage_of(&[region(-10.0, -10.0, 20.0, 20.0)]),
+            [(0, 0, 15, 15)]
+        );
+        assert_eq!(
+            damage_of(&[region(799.5, 1279.5, 20.0, 20.0)]),
+            [(1199, 1919, 1, 1)]
+        );
+    }
+
+    #[test]
+    fn an_unchanged_frame_still_has_damage() {
+        assert_eq!(damage_of(&[]), [(0, 0, 1, 1)]);
+        assert_eq!(
+            damage_of(&[region(900.0, 0.0, 10.0, 10.0)]),
+            [(0, 0, 1, 1)]
+        );
+    }
 }
