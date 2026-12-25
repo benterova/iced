@@ -170,11 +170,11 @@ where
     }
 
     fn state(&self) -> widget::tree::State {
-        widget::tree::State::new(State::default())
+        widget::tree::State::new(Internal::default())
     }
 
     fn tag(&self) -> widget::tree::Tag {
-        widget::tree::Tag::of::<State>()
+        widget::tree::Tag::of::<Internal>()
     }
 
     fn size(&self) -> Size<Length> {
@@ -216,12 +216,16 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let Internal { state, finger } = tree.state.downcast_mut::<Internal>();
+        finger.follow(event, Instant::now());
+
         if let Event::Mouse(_)
         | Event::Window(window::Event::RedrawRequested(_)) = event
         {
-            let state = tree.state.downcast_mut::<State>();
             let now = Instant::now();
-            let cursor_position = cursor.position_over(layout.bounds());
+            let cursor_position = cursor
+                .position_over(layout.bounds())
+                .filter(|_| !finger.is_pointer());
 
             match (*state, cursor_position) {
                 (State::Idle, Some(cursor_position)) => {
@@ -328,7 +332,7 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        let state = tree.state.downcast_ref::<State>();
+        let Internal { state, .. } = tree.state.downcast_ref::<Internal>();
 
         let mut children = tree.children.iter_mut();
 
@@ -416,6 +420,44 @@ pub enum Position {
     Right,
     /// The tooltip will follow the cursor.
     FollowCursor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Internal {
+    state: State,
+    finger: Finger,
+}
+
+/// Whether the cursor is where a finger touched the screen.
+///
+/// A finger does not hover, so it must not open a [`Tooltip`]. The cursor stays
+/// where the finger was lifted, until a mouse moves it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Finger {
+    last_event: Option<Instant>,
+}
+
+impl Finger {
+    /// A tap that no widget answers is followed by the events of a mouse.
+    const CLICK_TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn follow(&mut self, event: &Event, now: Instant) {
+        match event {
+            Event::Touch(_) => self.last_event = Some(now),
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+                if self.last_event.is_some_and(|last_event| {
+                    now.duration_since(last_event) > Self::CLICK_TIMEOUT
+                }) =>
+            {
+                self.last_event = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn is_pointer(&self) -> bool {
+        self.last_event.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -582,5 +624,52 @@ where
             cursor_position,
             &Rectangle::with_size(Size::INFINITE),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::touch;
+
+    #[test]
+    fn a_finger_is_not_a_mouse_until_a_mouse_moves() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let position = Point::new(5.0, 5.0);
+        let id = touch::Finger(1);
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position });
+        let mut finger = Finger::default();
+
+        finger.follow(&moved, start);
+        assert!(!finger.is_pointer());
+
+        finger.follow(
+            &Event::Touch(touch::Event::FingerPressed { id, position }),
+            start,
+        );
+        finger.follow(
+            &Event::Touch(touch::Event::FingerLifted { id, position }),
+            at(80),
+        );
+        assert!(finger.is_pointer());
+
+        // The click for a tap that nothing answered
+        finger.follow(&moved, at(80));
+        finger.follow(
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            at(80),
+        );
+        assert!(finger.is_pointer());
+
+        // Redraws do not bring the tooltip up later
+        finger.follow(
+            &Event::Window(window::Event::RedrawRequested(at(5000))),
+            at(5000),
+        );
+        assert!(finger.is_pointer());
+
+        finger.follow(&moved, at(5000));
+        assert!(!finger.is_pointer());
     }
 }
