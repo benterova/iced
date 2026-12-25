@@ -1,8 +1,8 @@
 use crate::core::{self, Size};
 use crate::graphics::Shell;
-use crate::image::atlas::{self, Atlas, Picture};
+use crate::image::atlas::{self, Atlas};
 #[cfg(feature = "image")]
-use crate::image::usage;
+use crate::image::{atlas::Picture, usage};
 
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
 use worker::Worker;
@@ -26,7 +26,7 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(
-        device: &wgpu::Device,
+        _device: &wgpu::Device,
         _queue: &wgpu::Queue,
         backend: wgpu::Backend,
         layout: wgpu::BindGroupLayout,
@@ -34,7 +34,7 @@ impl Cache {
     ) -> Self {
         #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
         let worker =
-            Worker::new(device, _queue, backend, layout.clone(), _shell);
+            Worker::new(_device, _queue, backend, layout.clone(), _shell);
 
         Self {
             atlas: Atlas::new(backend, layout),
@@ -48,7 +48,7 @@ impl Cache {
                 is_synchronous: false,
                 should_trim: false,
                 belt: wgpu::util::StagingBelt::new(
-                    device.clone(),
+                    _device.clone(),
                     2 * 1024 * 1024,
                 ),
             },
