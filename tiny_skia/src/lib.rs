@@ -475,9 +475,10 @@ mod tests {
         Wrapping,
     };
     use crate::core::{Renderer as _, alignment};
-    use crate::graphics::text;
+    use crate::graphics::text::{self, cosmic_text};
 
     use std::borrow::Cow;
+    use std::sync::Arc;
 
     const FONT: Font = Font::with_name("Fira Sans");
 
@@ -676,5 +677,88 @@ mod tests {
             &[Rectangle::new(Point::ORIGIN, Size::new(40.0, 100.0))],
         );
         assert_eq!(screen.difference(&expected), None);
+    }
+
+    #[test]
+    fn raw_text_stays_inside_of_its_clip_bounds() {
+        load_font();
+
+        let mut buffer = cosmic_text::Buffer::new_empty(
+            cosmic_text::Metrics::new(20.0, 20.0),
+        );
+        {
+            let mut font_system =
+                text::font_system().write().expect("Write font system");
+
+            buffer.set_size(Some(200.0), Some(100.0));
+            buffer.set_text(
+                "HHHHHHHHHHHH\nHHHHHHHHHHHH\nHHHHHHHHHHHH",
+                &text::to_attributes(FONT),
+                cosmic_text::Shaping::Advanced,
+                None,
+            );
+            buffer.shape_until_scroll(font_system.raw(), false);
+        }
+        let buffer = Arc::new(buffer);
+        let label = paragraph("HHHH", 20.0);
+
+        let mut renderer = Renderer::new(FONT, Pixels(20.0));
+        let mut screen = Screen::new(300, 200, 1.0);
+        let bounds = screen.bounds();
+
+        // Moved, so that the transformation has to be applied too
+        let clip_bounds =
+            Rectangle::new(Point::new(30.0, 110.0), Size::new(80.0, 25.0));
+        let offset = Transformation::translate(0.0, -100.0);
+        let visible = clip_bounds * offset;
+
+        let mut draw = |with_label: bool| {
+            renderer.reset(bounds);
+
+            if with_label {
+                // Cannot be seen, but leaves its own clip mask behind
+                core::text::Renderer::fill_paragraph(
+                    &mut renderer,
+                    &label,
+                    Point::new(200.0, 110.0),
+                    Color::WHITE,
+                    Rectangle::new(
+                        Point::new(200.0, 110.0),
+                        Size::new(10.0, 10.0),
+                    ),
+                );
+            }
+
+            renderer.start_transformation(offset);
+            graphics::text::Renderer::fill_raw(
+                &mut renderer,
+                Raw {
+                    buffer: Arc::downgrade(&buffer),
+                    position: Point::new(20.0, 100.0),
+                    color: Color::BLACK,
+                    clip_bounds,
+                },
+            );
+            renderer.end_transformation();
+
+            // In two parts, so that the text has to be clipped to them too
+            for x in [0.0, 60.0] {
+                screen.draw(
+                    &mut renderer,
+                    &[Rectangle::new(
+                        Point::new(x, 0.0),
+                        Size::new(if x == 0.0 { 60.0 } else { 240.0 }, 140.0),
+                    )],
+                );
+            }
+
+            screen.ink().expect("Some text is visible")
+        };
+
+        let alone = draw(false);
+        assert!(alone.is_within(&visible), "{alone:?} is not in {visible:?}");
+        assert!(alone.width > 70.0 && alone.height > 15.0, "{alone:?}");
+
+        assert_eq!(draw(true), alone);
     }
 }

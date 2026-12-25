@@ -476,22 +476,39 @@ impl Engine {
                 };
 
                 let transformation = transformation * *local_transformation;
+                let Some(clip_bounds) = clip_bounds
+                    .intersection(&(raw.clip_bounds * transformation))
+                else {
+                    return;
+                };
+
                 let (width_opt, height_opt) = buffer.size();
 
-                let physical_bounds = Rectangle::new(
-                    raw.position,
-                    Size::new(
-                        width_opt.unwrap_or(clip_bounds.width),
-                        height_opt.unwrap_or(clip_bounds.height),
+                // Without a size, the text may be of any length
+                let physical_bounds = text::ink_bounds(
+                    Rectangle::new(
+                        raw.position,
+                        Size::new(
+                            width_opt.unwrap_or(f32::INFINITY),
+                            height_opt.unwrap_or(f32::INFINITY),
+                        ),
                     ),
-                ) * transformation;
+                    buffer.metrics().font_size.into(),
+                    transformation,
+                );
 
                 if !clip_bounds.intersects(&physical_bounds) {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask =
+                    match physical_bounds.is_within_strict(&clip_bounds) {
+                        true => None,
+                        false => {
+                            adjust_clip_mask(clip_mask, clip_bounds);
+                            Some(clip_mask as &_)
+                        }
+                    };
 
                 self.text_pipeline.draw_raw(
                     &buffer,
