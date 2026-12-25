@@ -43,7 +43,9 @@ impl Cache {
                 cache: crate::image::raster::Cache::default(),
                 pending: HashMap::new(),
                 resampled: FxHashMap::default(),
+                resampling: FxHashMap::default(),
                 frame: 0,
+                is_synchronous: false,
                 should_trim: false,
                 belt: wgpu::util::StagingBelt::new(
                     device.clone(),
@@ -55,6 +57,13 @@ impl Cache {
             #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
             worker,
         }
+    }
+
+    /// Sets whether pictures are loaded at once, instead of appearing in a later
+    /// frame. Something that is drawn only once needs that. Returns the last value.
+    #[cfg(feature = "image")]
+    pub fn set_synchronous(&mut self, is_synchronous: bool) -> bool {
+        std::mem::replace(&mut self.raster.is_synchronous, is_synchronous)
     }
 
     #[cfg(feature = "image")]
@@ -201,7 +210,7 @@ impl Cache {
             #[cfg(not(target_arch = "wasm32"))]
             &self.worker,
             handle,
-            None,
+            self.raster.is_synchronous,
         )?;
 
         Some(image.dimensions())
@@ -225,6 +234,11 @@ impl Cache {
         use crate::graphics::image::{downsample, downsample_target, load};
         use crate::image::raster::Memory;
 
+        // The size of a picture that is still being loaded is unknown
+        if !(bounds.width.is_finite() && bounds.height.is_finite()) {
+            return None;
+        }
+
         self.receive();
 
         let dimensions = load_image(
@@ -233,17 +247,65 @@ impl Cache {
             #[cfg(not(target_arch = "wasm32"))]
             &self.worker,
             handle,
-            None,
+            self.raster.is_synchronous,
         )?
         .dimensions();
+
+        let is_synchronous = self.raster.is_synchronous || is_cheap(handle);
 
         if let Some(target) = downsample_target(dimensions, bounds) {
             let key = (handle.id(), target.width, target.height);
 
             if !self.raster.resampled.contains_key(&key) {
                 let memory = self.raster.cache.draw(handle)?;
-                let image = memory.host().or_else(|| load(handle).ok())?;
-                let image = downsample(&image, target);
+
+                let pixels = if is_synchronous {
+                    let image = memory.host().or_else(|| load(handle).ok())?;
+
+                    Some(downsample(&image, target).into_raw())
+                } else {
+                    let resampling = &mut self.raster.resampling;
+                    let is_running =
+                        matches!(resampling.get(&handle.id()), Some(None));
+
+                    let copy = if is_running {
+                        None
+                    } else {
+                        resampling
+                            .remove(&handle.id())
+                            .flatten()
+                            .filter(|copy| copy.size == target)
+                    };
+
+                    // Also when the size has changed in the meantime
+                    if copy.is_none() && !is_running {
+                        let _ = resampling.insert(handle.id(), None);
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.worker.resample(handle, memory.host(), target);
+                    }
+
+                    copy.map(|copy| copy.pixels)
+                };
+
+                // The small copy is enough from now on
+                if let Memory::Host(_) = memory {
+                    *memory = Memory::Measured(dimensions);
+                }
+
+                let Some(pixels) = pixels else {
+                    // Draw a copy of another size until this one is ready
+                    let resampled = self
+                        .raster
+                        .resampled
+                        .iter_mut()
+                        .filter(|((id, _, _), _)| *id == handle.id())
+                        .max_by_key(|(_, resampled)| resampled.last_used)
+                        .map(|(_, resampled)| resampled)?;
+                    resampled.last_used = self.raster.frame;
+
+                    return self.atlas.locate(&resampled.picture);
+                };
 
                 let picture = self.atlas.upload_picture(
                     device,
@@ -251,13 +313,8 @@ impl Cache {
                     belt,
                     target.width,
                     target.height,
-                    &image,
+                    &pixels,
                 )?;
-
-                // The small copy is enough from now on
-                if let Memory::Host(_) = memory {
-                    *memory = Memory::Measured(dimensions);
-                }
 
                 let _ = self.raster.resampled.insert(
                     key,
@@ -276,6 +333,17 @@ impl Cache {
         }
 
         if let Some(Memory::Measured(_)) = self.raster.cache.get_mut(handle) {
+            if !is_synchronous {
+                if !self.raster.pending.contains_key(&handle.id()) {
+                    let _ = self.raster.pending.insert(handle.id(), Vec::new());
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.worker.decode(handle);
+                }
+
+                return None;
+            }
+
             self.raster.cache.insert(handle, Memory::load(handle));
         }
 
@@ -371,6 +439,13 @@ impl Cache {
             let frame = self.raster.frame;
             self.raster.frame += 1;
 
+            // A copy that was not drawn at once left the view, or changed its size
+            self.raster.resampling.retain(|_, copy| {
+                copy.as_ref().is_none_or(|copy| {
+                    frame - copy.received <= usage::TRIM_INTERVAL
+                })
+            });
+
             if self.raster.should_trim
                 || frame.is_multiple_of(usage::TRIM_INTERVAL)
             {
@@ -438,7 +513,37 @@ impl Cache {
                         },
                     );
                 }
+                worker::Work::Decoded { handle, image } => {
+                    let is_allocated = self
+                        .raster
+                        .pending
+                        .get(&handle.id())
+                        .is_some_and(|callbacks| !callbacks.is_empty());
+
+                    if is_allocated {
+                        // Someone asked for a texture in the meantime
+                        self.worker.upload(&handle, image);
+                    } else {
+                        let _ = self.raster.pending.remove(&handle.id());
+                        self.raster.cache.insert(&handle, Memory::Host(image));
+                    }
+                }
+                worker::Work::Resampled {
+                    handle,
+                    size,
+                    pixels,
+                } => {
+                    let _ = self.raster.resampling.insert(
+                        handle.id(),
+                        Some(SmallCopy {
+                            size,
+                            pixels,
+                            received: self.raster.frame,
+                        }),
+                    );
+                }
                 worker::Work::Error { handle, error } => {
+                    let _ = self.raster.resampling.remove(&handle.id());
                     let callbacks = self.raster.pending.remove(&handle.id());
 
                     if let Some(callbacks) = callbacks {
@@ -466,7 +571,10 @@ struct Raster {
     cache: crate::image::raster::Cache,
     pending: HashMap<core::image::Id, Vec<Callback>>,
     resampled: FxHashMap<(core::image::Id, u32, u32), Resampled>,
+    /// The pictures the worker resamples, or has resampled.
+    resampling: FxHashMap<core::image::Id, Option<SmallCopy>>,
     frame: u64,
+    is_synchronous: bool,
     should_trim: bool,
     belt: wgpu::util::StagingBelt,
 }
@@ -475,6 +583,14 @@ struct Raster {
 /// 72 by 72 pixels.
 #[cfg(feature = "image")]
 const MAX_RESAMPLED: usize = 4 * 1024 * 1024;
+
+/// A small copy of a picture that is not in the atlas yet.
+#[cfg(feature = "image")]
+struct SmallCopy {
+    size: Size<u32>,
+    pixels: Vec<u8>,
+    received: u64,
+}
 
 #[cfg(feature = "image")]
 struct Resampled {
@@ -486,34 +602,33 @@ struct Resampled {
 type Callback =
     Box<dyn FnOnce(Result<core::image::Allocation, core::image::Error>) + Send>;
 
+/// Whether a picture needs no decoding, or cannot be loaded by the worker.
+#[cfg(feature = "image")]
+fn is_cheap(handle: &core::image::Handle) -> bool {
+    // TODO: Concurrent support for Wasm
+    cfg!(target_arch = "wasm32")
+        || matches!(handle, core::image::Handle::Rgba { .. })
+}
+
+/// Returns a picture, or nothing while the worker decodes it.
 #[cfg(feature = "image")]
 fn load_image<'a>(
     cache: &'a mut crate::image::raster::Cache,
     pending: &mut HashMap<core::image::Id, Vec<Callback>>,
     #[cfg(not(target_arch = "wasm32"))] worker: &Worker,
     handle: &core::image::Handle,
-    callback: Option<Callback>,
+    is_synchronous: bool,
 ) -> Option<&'a mut crate::image::raster::Memory> {
     use crate::image::raster::Memory;
 
     if !cache.contains(handle) {
-        if cfg!(target_arch = "wasm32") {
-            // TODO: Concurrent support for Wasm
-            cache.insert(handle, Memory::load(handle));
-        } else if let core::image::Handle::Rgba { .. } = handle {
-            // Load RGBA handles synchronously, since it's very cheap
+        if is_synchronous || is_cheap(handle) {
             cache.insert(handle, Memory::load(handle));
         } else if !pending.contains_key(&handle.id()) {
-            if callback.is_some() {
-                let _ = pending.insert(handle.id(), Vec::from_iter(callback));
+            let _ = pending.insert(handle.id(), Vec::new());
 
-                #[cfg(not(target_arch = "wasm32"))]
-                worker.load(handle);
-            } else {
-                // Synchronous fallback when no callback is provided,
-                // needed for one-shot renders like drag icon screenshots
-                cache.insert(handle, Memory::load(handle));
-            }
+            #[cfg(not(target_arch = "wasm32"))]
+            worker.decode(handle);
         }
     }
 
@@ -533,7 +648,7 @@ mod worker {
     use std::thread;
 
     pub struct Worker {
-        jobs: mpsc::SyncSender<Job>,
+        jobs: mpsc::Sender<Job>,
         quit: mpsc::SyncSender<()>,
         work: mpsc::Receiver<Work>,
         handle: Option<std::thread::JoinHandle<()>>,
@@ -547,9 +662,11 @@ mod worker {
             texture_layout: wgpu::BindGroupLayout,
             shell: &Shell,
         ) -> Self {
-            let (jobs_sender, jobs_receiver) = mpsc::sync_channel(1_000);
+            // A long list asks for all of its pictures at once. The interface must
+            // not wait for the worker then.
+            let (jobs_sender, jobs_receiver) = mpsc::channel();
             let (quit_sender, quit_receiver) = mpsc::sync_channel(1);
-            let (work_sender, work_receiver) = mpsc::sync_channel(1_000);
+            let (work_sender, work_receiver) = mpsc::channel();
 
             let instance = Instance {
                 device: device.clone(),
@@ -578,6 +695,25 @@ mod worker {
 
         pub fn load(&self, handle: &image::Handle) {
             let _ = self.jobs.send(Job::Load(handle.clone()));
+        }
+
+        /// Loads a picture into memory. It becomes a texture when it is drawn.
+        pub fn decode(&self, handle: &image::Handle) {
+            let _ = self.jobs.send(Job::Decode(handle.clone()));
+        }
+
+        /// Makes a small copy of a picture, and loads it first if necessary.
+        pub fn resample(
+            &self,
+            handle: &image::Handle,
+            image: Option<raster::Image>,
+            size: Size<u32>,
+        ) {
+            let _ = self.jobs.send(Job::Resample {
+                handle: handle.clone(),
+                image,
+                size,
+            });
         }
 
         pub fn upload(&self, handle: &image::Handle, image: raster::Image) {
@@ -612,13 +748,19 @@ mod worker {
         shell: Shell,
         belt: wgpu::util::StagingBelt,
         jobs: mpsc::Receiver<Job>,
-        output: mpsc::SyncSender<Work>,
+        output: mpsc::Sender<Work>,
         quit: mpsc::Receiver<()>,
     }
 
     #[derive(Debug)]
     enum Job {
         Load(image::Handle),
+        Decode(image::Handle),
+        Resample {
+            handle: image::Handle,
+            image: Option<raster::Image>,
+            size: Size<u32>,
+        },
         Upload {
             handle: image::Handle,
             rgba: Bytes,
@@ -630,6 +772,15 @@ mod worker {
     }
 
     pub enum Work {
+        Decoded {
+            handle: image::Handle,
+            image: raster::Image,
+        },
+        Resampled {
+            handle: image::Handle,
+            size: Size<u32>,
+            pixels: Vec<u8>,
+        },
         Upload {
             handle: image::Handle,
             entry: atlas::Entry,
@@ -668,6 +819,34 @@ mod worker {
                                     .send(Work::Error { handle, error });
                             }
                         }
+                    }
+                    Job::Decode(handle) => {
+                        let _ = self.output.send(
+                            match crate::graphics::image::load(&handle) {
+                                Ok(image) => Work::Decoded { handle, image },
+                                Err(error) => Work::Error { handle, error },
+                            },
+                        );
+                        self.shell.invalidate_layout();
+                    }
+                    Job::Resample {
+                        handle,
+                        image,
+                        size,
+                    } => {
+                        use crate::graphics::image::{downsample, load};
+
+                        let image = image.map_or_else(|| load(&handle), Ok);
+
+                        let _ = self.output.send(match image {
+                            Ok(image) => Work::Resampled {
+                                handle,
+                                size,
+                                pixels: downsample(&image, size).into_raw(),
+                            },
+                            Err(error) => Work::Error { handle, error },
+                        });
+                        self.shell.request_redraw();
                     }
                     Job::Upload {
                         handle,

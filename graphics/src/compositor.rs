@@ -42,6 +42,12 @@ pub trait Compositor: Sized {
     /// Creates a [`Self::Renderer`] for the [`Compositor`].
     fn create_renderer(&self) -> Self::Renderer;
 
+    /// Creates a [`Self::Renderer`] for something that is drawn only once, such as
+    /// the icon of a drag. It has to load its pictures before it draws.
+    fn create_snapshot_renderer(&self) -> Self::Renderer {
+        self.create_renderer()
+    }
+
     /// Crates a new [`Surface`] for the given window.
     ///
     /// [`Surface`]: Self::Surface

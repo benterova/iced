@@ -68,7 +68,7 @@ mod tests {
     fn what_fits_stays_until_it_is_old() {
         let items = [('a', 1, 40), ('b', 5, 40)];
 
-        assert_eq!(drop_at(1 + MAX_AGE, &items), []);
+        assert_eq!(drop_at(1 + MAX_AGE, &items), Vec::<char>::new());
         assert_eq!(drop_at(2 + MAX_AGE, &items), ['a']);
         assert_eq!(drop_at(6 + MAX_AGE, &items), ['a', 'b']);
     }

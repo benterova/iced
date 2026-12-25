@@ -468,6 +468,10 @@ impl graphics::Compositor for Compositor {
         )
     }
 
+    fn create_snapshot_renderer(&self) -> Self::Renderer {
+        self.create_renderer().synchronous()
+    }
+
     fn create_surface<W: compositor::Window>(
         &mut self,
         window: W,

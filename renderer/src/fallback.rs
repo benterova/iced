@@ -346,6 +346,17 @@ where
         }
     }
 
+    fn create_snapshot_renderer(&self) -> Self::Renderer {
+        match self {
+            Self::Primary(compositor) => {
+                Renderer::Primary(compositor.create_snapshot_renderer())
+            }
+            Self::Secondary(compositor) => {
+                Renderer::Secondary(compositor.create_snapshot_renderer())
+            }
+        }
+    }
+
     fn create_surface<W: compositor::Window + Clone>(
         &mut self,
         window: W,

@@ -180,10 +180,38 @@ impl Renderer {
         submission
     }
 
+    /// Loads all pictures at once, instead of in the background.
+    pub(crate) fn synchronous(self) -> Self {
+        #[cfg(feature = "image")]
+        let _ = self.image_cache.borrow_mut().set_synchronous(true);
+
+        self
+    }
+
     /// Renders the current surface to an offscreen buffer.
     ///
     /// Returns RGBA bytes of the texture data.
     pub fn screenshot(
+        &mut self,
+        viewport: &Viewport,
+        background_color: Color,
+    ) -> Vec<u8> {
+        #[cfg(feature = "image")]
+        let is_synchronous =
+            self.image_cache.borrow_mut().set_synchronous(true);
+
+        let bytes = self.read_frame(viewport, background_color);
+
+        #[cfg(feature = "image")]
+        let _ = self
+            .image_cache
+            .borrow_mut()
+            .set_synchronous(is_synchronous);
+
+        bytes
+    }
+
+    fn read_frame(
         &mut self,
         viewport: &Viewport,
         background_color: Color,
@@ -1020,7 +1048,7 @@ impl renderer::Headless for Renderer {
             Shell::headless(),
         );
 
-        Some(Self::new(engine, default_font, default_text_size))
+        Some(Self::new(engine, default_font, default_text_size).synchronous())
     }
 
     fn name(&self) -> String {
@@ -1281,5 +1309,71 @@ mod tests {
 
         assert_eq!(renderer.measure_svg(&handle), Size::new(16, 16));
         assert!(draw(&mut renderer, handle) == first);
+    }
+
+    #[test]
+    fn a_picture_appears_when_the_worker_has_loaded_it() {
+        use std::time::{Duration, Instant};
+
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+
+        let native = Size::new(256, 256);
+        let size = Size::new(64, 64);
+        let bounds = Rectangle::with_size(Size::new(64.0, 64.0));
+        let path = std::env::temp_dir()
+            .join(format!("iced_wgpu_picture_{}.ppm", std::process::id()));
+
+        let mut file =
+            format!("P6 {} {} 255\n", native.width, native.height).into_bytes();
+        for pixel in noise(native, 3).chunks_exact(4) {
+            file.extend(&pixel[..3]);
+        }
+        std::fs::write(&path, file).expect("Write picture");
+
+        let handle = Handle::from_path(&path);
+
+        if graphics::image::load(&handle).is_err() {
+            eprintln!("skipped: no codecs");
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+
+        let image = core::Image::new(handle.clone());
+        let expected = capture(&mut renderer, size, |renderer| {
+            renderer.draw_image(image.clone(), bounds, bounds);
+        });
+
+        let mut renderer =
+            Renderer::new(renderer.engine.clone(), Font::DEFAULT, Pixels(16.0));
+        let viewport = Viewport::with_physical_size(size, 1.0);
+        let start = Instant::now();
+        let wait = |is_ready: &mut dyn FnMut() -> bool| {
+            while !is_ready() {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // It is not decoded on this thread
+        assert_eq!(renderer.measure_image(&handle), None);
+        wait(&mut || renderer.measure_image(&handle) == Some(native));
+
+        let mut frames = 0;
+        wait(&mut || {
+            frames += 1;
+            renderer.reset(bounds);
+            renderer.draw_image(image.clone(), bounds, bounds);
+            renderer.read_frame(&viewport, Color::BLACK) == expected
+        });
+        assert!(frames > 1, "it was resampled on this thread");
+
+        let _ = std::fs::remove_file(&path);
+
+        // The small copy does not need the file
+        renderer.reset(bounds);
+        renderer.draw_image(image, bounds, bounds);
+        assert!(renderer.read_frame(&viewport, Color::BLACK) == expected);
     }
 }

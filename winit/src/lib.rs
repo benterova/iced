@@ -1879,7 +1879,8 @@ async fn run_instance<P>(
                         let mut icon_surface =
                             i.downcast::<P::Theme, P::Renderer>();
 
-                        let mut renderer = compositor.create_renderer();
+                        let mut renderer =
+                            compositor.create_snapshot_renderer();
 
                         let lim = core::layout::Limits::new(
                             Size::new(1., 1.),
