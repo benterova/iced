@@ -343,6 +343,19 @@ impl Renderer {
         self.layers.merge();
 
         for layer in self.layers.iter() {
+            if !layer.triangles.is_empty()
+                && let Some(bounds) = physical_bounds
+                    .intersection(&(layer.bounds * scale_factor as f32))
+            {
+                self.triangle.extend_region(
+                    &layer.triangles,
+                    bounds,
+                    Transformation::scale(scale_factor as f32),
+                );
+            }
+        }
+
+        for layer in self.layers.iter() {
             let clip_bounds = layer.bounds * scale_factor as f32;
 
             if physical_bounds
@@ -1240,7 +1253,11 @@ mod tests {
         let bounds = Rectangle::with_size(Size::new(400.0, 300.0));
         let mesh = triangle(Point::new(50.0, 60.0), 100.0, bounds);
         let has_targets = |renderer: &Renderer| {
-            renderer.engine.triangle_pipeline.has_msaa_targets()
+            renderer
+                .engine
+                .triangle_pipeline
+                .msaa_target_size()
+                .is_some()
         };
 
         let first = capture(&mut renderer, size, |renderer| {
@@ -1375,5 +1392,130 @@ mod tests {
         renderer.reset(bounds);
         renderer.draw_image(image, bounds, bounds);
         assert!(renderer.read_frame(&viewport, Color::BLACK) == expected);
+    }
+
+    #[test]
+    fn a_mesh_is_drawn_where_it_belongs() {
+        use graphics::mesh::Renderer as _;
+
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+
+        let size = Size::new(256, 256);
+        let window = Rectangle::with_size(Size::new(256.0, 256.0));
+        let square = |clip_bounds| {
+            let vertex = |x, y| mesh::SolidVertex2D {
+                position: [x, y],
+                color: graphics::color::pack(Color::WHITE),
+            };
+
+            graphics::Mesh::Solid {
+                buffers: mesh::Indexed {
+                    vertices: vec![
+                        vertex(100.0, 50.0),
+                        vertex(110.0, 50.0),
+                        vertex(110.0, 60.0),
+                        vertex(100.0, 60.0),
+                    ],
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                },
+                transformation: Transformation::IDENTITY,
+                clip_bounds,
+            }
+        };
+
+        // The clip bounds must not move what is inside of them
+        for clip_bounds in [
+            window,
+            Rectangle::new(Point::new(90.0, 40.0), Size::new(30.0, 30.0)),
+        ] {
+            let output = capture(&mut renderer, size, |renderer| {
+                renderer.draw_mesh(square(clip_bounds));
+            });
+
+            for (i, pixel) in output.chunks_exact(4).enumerate() {
+                let is_inside = (100..110).contains(&(i % 256))
+                    && (50..60).contains(&(i / 256));
+
+                assert_eq!(
+                    pixel[0] == 255,
+                    is_inside,
+                    "{}, {}, {clip_bounds:?}",
+                    i % 256,
+                    i / 256
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_drawing_looks_the_same_with_small_buffers() {
+        use graphics::mesh::Renderer as _;
+
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+
+        let size = Size::new(900, 700);
+        let viewport = Viewport::with_physical_size(size, 1.5);
+        let window = Rectangle::with_size(viewport.logical_size());
+        let layer = Rectangle::new(Point::new(20.0, 30.0), Size::INFINITE);
+
+        // Two drawings in two layers, one of them moved and partly cut off
+        let mut draw = |is_full: bool| {
+            renderer.reset(window);
+
+            if is_full {
+                // Nothing to see, but it needs buffers for the whole window
+                renderer.draw_mesh(triangle(
+                    Point::new(-50.0, -50.0),
+                    1.0,
+                    window,
+                ));
+            }
+
+            renderer.draw_mesh(triangle(
+                Point::new(203.0, 101.0),
+                60.0,
+                Rectangle::new(Point::new(200.0, 100.0), Size::new(50.3, 70.7)),
+            ));
+            renderer.with_layer(layer, |renderer| {
+                renderer.with_translation(
+                    Vector::new(17.0, -9.0),
+                    |renderer| {
+                        renderer.draw_mesh(triangle(
+                            Point::new(100.0, 140.0),
+                            80.0,
+                            Rectangle::new(
+                                Point::new(110.0, 130.0),
+                                Size::new(100.0, 100.0),
+                            ),
+                        ));
+                    },
+                );
+            });
+
+            let output = renderer.screenshot(&viewport, Color::BLACK);
+
+            (
+                output,
+                renderer
+                    .engine
+                    .triangle_pipeline
+                    .msaa_target_size()
+                    .expect("Antialiasing buffers"),
+            )
+        };
+
+        let (small, small_size) = draw(false);
+        let (full, full_size) = draw(true);
+
+        assert!(small_size.width < 320 && small_size.height < 320);
+        assert!(full_size.width >= 900 && full_size.height >= 700);
+        assert!(small.chunks_exact(4).any(|pixel| pixel[0] == 255));
+
+        let difference = small.iter().zip(&full).map(|(a, b)| a.abs_diff(*b));
+        assert!(difference.max() <= Some(1));
     }
 }

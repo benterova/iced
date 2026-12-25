@@ -133,6 +133,8 @@ pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
     has_meshes: bool,
+    /// The part of the window that the meshes of this frame cover.
+    region: Option<Rectangle<u32>>,
     storage: Storage,
 }
 
@@ -146,7 +148,57 @@ impl State {
             layers: Vec::new(),
             prepare_layer: 0,
             has_meshes: false,
+            region: None,
             storage: Storage::new(),
+        }
+    }
+
+    /// Adds the meshes of a layer to the region that is drawn with antialiasing.
+    /// Every layer has to be added before the first one is prepared.
+    pub fn extend_region(
+        &mut self,
+        items: &[Item],
+        bounds: Rectangle,
+        scale: Transformation,
+    ) {
+        for item in items {
+            let (transformation, meshes) = match item {
+                Item::Group {
+                    transformation,
+                    meshes,
+                } => (transformation, meshes.as_slice()),
+                Item::Cached {
+                    transformation,
+                    cache,
+                } => (transformation, cache.batch()),
+            };
+
+            for mesh in meshes {
+                let Some(region) =
+                    clip_mesh(mesh, bounds, scale * *transformation)
+                else {
+                    continue;
+                };
+
+                self.region = Some(match self.region {
+                    Some(current) => {
+                        let x = current.x.min(region.x);
+                        let y = current.y.min(region.y);
+
+                        Rectangle {
+                            x,
+                            y,
+                            width: (current.x + current.width)
+                                .max(region.x + region.width)
+                                - x,
+                            height: (current.y + current.height)
+                                .max(region.y + region.height)
+                                - y,
+                        }
+                    }
+                    None => region,
+                });
+            }
         }
     }
 
@@ -160,12 +212,16 @@ impl State {
         scale: Transformation,
         target_size: Size<u32>,
     ) {
+        // Nothing of the meshes is visible
+        let Some(region) = self.region else {
+            return;
+        };
         self.has_meshes = true;
 
         let projection = if let Some((state, pipeline)) =
             self.msaa.as_mut().zip(pipeline.msaa.as_ref())
         {
-            state.prepare(device, encoder, belt, pipeline, target_size) * scale
+            state.prepare(device, encoder, belt, pipeline, region) * scale
         } else {
             Transformation::orthographic(target_size.width, target_size.height)
                 * scale
@@ -226,6 +282,10 @@ impl State {
         bounds: Rectangle,
         screen_transformation: Transformation,
     ) -> usize {
+        let Some(region) = self.region else {
+            return 0;
+        };
+
         let mut layer_count = 0;
 
         let items = batch.iter().filter_map(|item| match item {
@@ -263,6 +323,7 @@ impl State {
             &pipeline.solid,
             &pipeline.gradient,
             bounds,
+            region,
             items,
         );
 
@@ -278,14 +339,15 @@ impl State {
             msaa.release();
         }
 
+        self.region = None;
         self.prepare_layer = 0;
     }
 }
 
 impl Pipeline {
     #[cfg(all(test, feature = "image"))]
-    pub fn has_msaa_targets(&self) -> bool {
-        self.msaa.as_ref().is_some_and(msaa::Pipeline::has_targets)
+    pub fn msaa_target_size(&self) -> Option<Size<u32>> {
+        self.msaa.as_ref().and_then(msaa::Pipeline::target_size)
     }
 
     pub fn new(
@@ -301,6 +363,17 @@ impl Pipeline {
     }
 }
 
+/// Returns the pixels of the window that a [`Mesh`] may touch.
+fn clip_mesh(
+    mesh: &Mesh,
+    bounds: Rectangle,
+    transformation: Transformation,
+) -> Option<Rectangle<u32>> {
+    bounds
+        .intersection(&(mesh.clip_bounds() * transformation))
+        .and_then(Rectangle::snap)
+}
+
 fn render<'a>(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
@@ -308,9 +381,17 @@ fn render<'a>(
     solid: &solid::Pipeline,
     gradient: &gradient::Pipeline,
     bounds: Rectangle,
+    region: Rectangle<u32>,
     group: impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)>,
 ) {
     {
+        // The antialiasing targets only hold the region
+        let origin = if msaa.is_some() {
+            Point::new(region.x, region.y)
+        } else {
+            Point::new(0, 0)
+        };
+
         let mut render_pass = if let Some((_state, pipeline)) = &mut msaa {
             pipeline.render_pass(encoder)
         } else {
@@ -338,6 +419,7 @@ fn render<'a>(
                 gradient,
                 meshes,
                 bounds,
+                origin,
                 transformation,
                 &mut render_pass,
             );
@@ -345,7 +427,7 @@ fn render<'a>(
     }
 
     if let Some((state, pipeline)) = msaa {
-        state.render(pipeline, encoder, target);
+        state.render(pipeline, encoder, target, region);
     }
 }
 
@@ -486,6 +568,7 @@ impl Layer {
         gradient: &'a gradient::Pipeline,
         meshes: &[Mesh],
         bounds: Rectangle,
+        origin: Point<u32>,
         transformation: Transformation,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
@@ -497,9 +580,7 @@ impl Layer {
         let mut last_is_solid = None;
 
         for mesh in meshes {
-            let Some(clip_bounds) = bounds
-                .intersection(&(mesh.clip_bounds() * transformation))
-                .and_then(Rectangle::snap)
+            let Some(clip_bounds) = clip_mesh(mesh, bounds, transformation)
             else {
                 match mesh {
                     Mesh::Solid { buffers, .. } => {
@@ -515,8 +596,8 @@ impl Layer {
             };
 
             render_pass.set_scissor_rect(
-                clip_bounds.x,
-                clip_bounds.y,
+                clip_bounds.x - origin.x,
+                clip_bounds.y - origin.y,
                 clip_bounds.width,
                 clip_bounds.height,
             );

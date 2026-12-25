@@ -1,4 +1,4 @@
-use crate::core::{Size, Transformation};
+use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics;
 
 use std::num::NonZeroU64;
@@ -140,12 +140,13 @@ impl Pipeline {
     }
 
     #[cfg(all(test, feature = "image"))]
-    pub fn has_targets(&self) -> bool {
+    pub fn target_size(&self) -> Option<Size<u32>> {
         self.targets
             .current
             .read()
             .expect("Read MSAA targets")
-            .is_some()
+            .as_ref()
+            .map(|targets| targets.size)
     }
 
     fn targets(
@@ -161,12 +162,25 @@ impl Pipeline {
                 if region_size.width <= targets.size.width
                     && region_size.height <= targets.size.height => {}
             _ => {
+                // In steps, so that a drawing that grows does not need new
+                // targets in each frame
+                let size = targets.as_ref().map_or(region_size, |targets| {
+                    Size::new(
+                        region_size.width.max(targets.size.width),
+                        region_size.height.max(targets.size.height),
+                    )
+                });
+                let limit = device.limits().max_texture_dimension_2d;
+
                 *targets = Some(Targets::new(
                     device,
                     self.format,
                     &self.texture_layout,
                     self.sample_count,
-                    region_size,
+                    Size::new(
+                        size.width.next_multiple_of(64).min(limit),
+                        size.height.next_multiple_of(64).min(limit),
+                    ),
                 ));
             }
         }
@@ -350,18 +364,19 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
         pipeline: &Pipeline,
-        region_size: Size<u32>,
+        region: Rectangle<u32>,
     ) -> Transformation {
         if !self.is_user {
             self.is_user = true;
             let _ = self.targets.users.fetch_add(1, atomic::Ordering::Relaxed);
         }
 
-        let targets = pipeline.targets(device, region_size);
+        let targets =
+            pipeline.targets(device, Size::new(region.width, region.height));
 
         let ratio = Ratio {
-            u: region_size.width as f32 / targets.size.width as f32,
-            v: region_size.height as f32 / targets.size.height as f32,
+            u: region.width as f32 / targets.size.width as f32,
+            v: region.height as f32 / targets.size.height as f32,
             _padding: [0.0; 2],
         };
 
@@ -379,6 +394,7 @@ impl State {
         }
 
         Transformation::orthographic(targets.size.width, targets.size.height)
+            * Transformation::translate(-(region.x as f32), -(region.y as f32))
     }
 
     pub fn render(
@@ -386,6 +402,7 @@ impl State {
         pipeline: &Pipeline,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        region: Rectangle<u32>,
     ) {
         let mut render_pass =
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -405,6 +422,20 @@ impl State {
                 multiview_mask: None,
             });
 
+        render_pass.set_viewport(
+            region.x as f32,
+            region.y as f32,
+            region.width as f32,
+            region.height as f32,
+            0.0,
+            1.0,
+        );
+        render_pass.set_scissor_rect(
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+        );
         render_pass.set_pipeline(&pipeline.raw);
         render_pass.set_bind_group(0, &self.constants, &[]);
         render_pass.set_bind_group(
