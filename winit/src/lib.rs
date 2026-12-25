@@ -1069,15 +1069,10 @@ async fn run_instance<P>(
                     platform_specific_handler.send_wayland(
                         platform_specific::Action::ResizeWindow(id),
                     );
-                    window.redraw_requested = true;
-                    control_sender
-                        .start_send(Control::Winit(
-                            window.raw.id(),
-                            WindowEvent::RedrawRequested,
-                        ))
-                        .expect("Send redraw event");
+                    // Waits for the frame callback, so this frame is not followed by
+                    // a second one at once.
+                    window.raw.request_redraw();
                 }
-                window.redraw_requested = false;
 
                 let physical_size = window.state.physical_size();
                 let mut logical_size = window.state.logical_size();
