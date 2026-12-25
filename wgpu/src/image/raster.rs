@@ -87,6 +87,8 @@ const MAX_LARGE: usize = 8 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct Cache {
     map: FxHashMap<image::Id, Entry>,
+    /// What was replaced since the last frame. The current one may still draw it.
+    replaced: Vec<Memory>,
     frame: u64,
     should_trim: bool,
 }
@@ -117,7 +119,7 @@ impl Cache {
     }
 
     pub fn insert(&mut self, handle: &image::Handle, memory: Memory) {
-        let _ = self.map.insert(
+        let replaced = self.map.insert(
             handle.id(),
             Entry {
                 memory,
@@ -125,6 +127,14 @@ impl Cache {
                 last_drawn: self.frame,
             },
         );
+
+        if let Some(Entry {
+            memory: memory @ Memory::Device { .. },
+            ..
+        }) = replaced
+        {
+            self.replaced.push(memory);
+        }
 
         self.should_trim = true;
     }
@@ -138,6 +148,10 @@ impl Cache {
         atlas: &mut Atlas,
         on_drop: impl Fn(Arc<wgpu::BindGroup>),
     ) {
+        for memory in self.replaced.drain(..) {
+            free(memory, atlas, &on_drop);
+        }
+
         let frame = self.frame;
         self.frame += 1;
 
@@ -176,21 +190,33 @@ impl Cache {
             };
             let measured = Memory::Measured(entry.memory.dimensions());
 
-            if let Memory::Device {
-                entry, bind_group, ..
-            } = std::mem::replace(&mut entry.memory, measured)
-            {
-                if let Some(bind_group) = bind_group {
-                    on_drop(bind_group);
-                } else {
-                    atlas.remove(&entry);
-                }
-            }
+            free(
+                std::mem::replace(&mut entry.memory, measured),
+                atlas,
+                &on_drop,
+            );
         }
 
         self.map.retain(|_, entry| {
             frame - entry.last_used <= usage::MAX_AGE
                 || entry.memory.size() != (0, 0)
         });
+    }
+}
+
+fn free(
+    memory: Memory,
+    atlas: &mut Atlas,
+    on_drop: impl Fn(Arc<wgpu::BindGroup>),
+) {
+    if let Memory::Device {
+        entry, bind_group, ..
+    } = memory
+    {
+        if let Some(bind_group) = bind_group {
+            on_drop(bind_group);
+        } else {
+            atlas.remove(&entry);
+        }
     }
 }

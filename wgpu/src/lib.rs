@@ -1394,6 +1394,114 @@ mod tests {
         assert!(renderer.read_frame(&viewport, Color::BLACK) == expected);
     }
 
+    /// Writes a picture that has to be decoded, or returns nothing without codecs.
+    fn picture_file(name: &str, size: Size<u32>) -> Option<Handle> {
+        let path = std::env::temp_dir()
+            .join(format!("iced_wgpu_{name}_{}.ppm", std::process::id()));
+
+        let mut file =
+            format!("P6 {} {} 255\n", size.width, size.height).into_bytes();
+        for pixel in noise(size, 5).chunks_exact(4) {
+            file.extend(&pixel[..3]);
+        }
+        std::fs::write(&path, file).expect("Write picture");
+
+        let handle = Handle::from_path(&path);
+
+        if graphics::image::load(&handle).is_err() {
+            eprintln!("skipped: no codecs");
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+
+        Some(handle)
+    }
+
+    fn wait_for_worker(renderer: &Renderer) {
+        let start = std::time::Instant::now();
+
+        while renderer.image_cache.borrow_mut().is_loading() {
+            assert!(start.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_picture_does_not_vanish_when_its_size_changes() {
+        let Some(renderer) = headless() else {
+            return;
+        };
+        let Some(handle) = picture_file("size", Size::new(256, 256)) else {
+            return;
+        };
+
+        // Not synchronous, like the renderer of a window
+        let mut renderer =
+            Renderer::new(renderer.engine.clone(), Font::DEFAULT, Pixels(16.0));
+        let size = Size::new(256, 256);
+        let viewport = Viewport::with_physical_size(size, 1.0);
+        let window = Rectangle::with_size(Size::new(256.0, 256.0));
+        let small = Rectangle::with_size(Size::new(64.0, 64.0));
+        let image = core::Image::new(handle.clone());
+
+        let draw = |renderer: &mut Renderer, bounds| {
+            renderer.reset(window);
+            renderer.draw_image(image.clone(), bounds, bounds);
+            renderer
+                .read_frame(&viewport, Color::BLACK)
+                .chunks_exact(4)
+                .any(|pixel| pixel[..3] != [0, 0, 0])
+        };
+
+        assert!(!draw(&mut renderer, window));
+        wait_for_worker(&renderer);
+        assert!(draw(&mut renderer, window));
+
+        // The small copy is not ready in this frame
+        assert!(draw(&mut renderer, small));
+
+        // Only the small copy is known
+        let mut renderer =
+            Renderer::new(renderer.engine.clone(), Font::DEFAULT, Pixels(16.0));
+        assert!(!draw(&mut renderer, small));
+        wait_for_worker(&renderer);
+        assert!(!draw(&mut renderer, small));
+        while !draw(&mut renderer, small) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(draw(&mut renderer, window));
+
+        if let Handle::Path(_, path) = handle {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn an_allocated_picture_is_not_replaced_by_the_worker() {
+        let Some(renderer) = headless() else {
+            return;
+        };
+        let Some(handle) = picture_file("allocated", Size::new(256, 256))
+        else {
+            return;
+        };
+
+        let renderer =
+            Renderer::new(renderer.engine.clone(), Font::DEFAULT, Pixels(16.0));
+
+        // The worker decodes it, but then it is needed at once
+        assert_eq!(renderer.measure_image(&handle), None);
+        let allocation = renderer.load_image(&handle).expect("Load picture");
+        wait_for_worker(&renderer);
+
+        let again = renderer.load_image(&handle).expect("Load picture");
+        assert!(std::ptr::eq(allocation.handle(), again.handle()));
+
+        if let Handle::Path(_, path) = handle {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     #[test]
     fn a_mesh_is_drawn_where_it_belongs() {
         use graphics::mesh::Renderer as _;

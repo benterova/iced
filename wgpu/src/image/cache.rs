@@ -197,6 +197,13 @@ impl Cache {
         }
     }
 
+    #[cfg(all(test, feature = "image"))]
+    pub fn is_loading(&mut self) -> bool {
+        self.receive();
+
+        !self.raster.pending.is_empty() || !self.raster.resampling.is_empty()
+    }
+
     #[cfg(feature = "image")]
     pub fn measure_image(
         &mut self,
@@ -294,17 +301,7 @@ impl Cache {
                 }
 
                 let Some(pixels) = pixels else {
-                    // Draw a copy of another size until this one is ready
-                    let resampled = self
-                        .raster
-                        .resampled
-                        .iter_mut()
-                        .filter(|((id, _, _), _)| *id == handle.id())
-                        .max_by_key(|(_, resampled)| resampled.last_used)
-                        .map(|(_, resampled)| resampled)?;
-                    resampled.last_used = self.raster.frame;
-
-                    return self.atlas.locate(&resampled.picture);
+                    return self.locate_another_size(handle);
                 };
 
                 let picture = self.atlas.upload_picture(
@@ -341,7 +338,7 @@ impl Cache {
                     self.worker.decode(handle);
                 }
 
-                return None;
+                return self.locate_another_size(handle);
             }
 
             self.raster.cache.insert(handle, Memory::load(handle));
@@ -349,14 +346,8 @@ impl Cache {
 
         let memory = self.raster.cache.draw(handle)?;
 
-        if let Memory::Device {
-            entry, bind_group, ..
-        } = memory
-        {
-            return Some((
-                entry,
-                bind_group.as_ref().or(self.atlas.bind_group())?,
-            ));
+        if let Memory::Device { .. } = memory {
+            return self.locate_texture(handle);
         }
 
         let image = memory.host()?;
@@ -380,15 +371,7 @@ impl Cache {
                 allocation: None,
             };
 
-            if let Memory::Device {
-                entry, bind_group, ..
-            } = memory
-            {
-                return Some((
-                    entry,
-                    bind_group.as_ref().or(self.atlas.bind_group())?,
-                ));
-            }
+            return self.locate_texture(handle);
         }
 
         if !self.raster.pending.contains_key(&handle.id()) {
@@ -398,7 +381,50 @@ impl Cache {
             self.worker.upload(handle, image);
         }
 
-        None
+        self.locate_another_size(handle)
+    }
+
+    /// Returns what is already in a texture of a picture, to draw it until the size
+    /// that is needed is ready.
+    #[cfg(feature = "image")]
+    fn locate_another_size(
+        &mut self,
+        handle: &core::image::Handle,
+    ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
+        let key = self
+            .raster
+            .resampled
+            .iter()
+            .filter(|((id, _, _), _)| *id == handle.id())
+            .max_by_key(|(_, resampled)| resampled.last_used)
+            .map(|(key, _)| *key);
+
+        let Some(key) = key else {
+            return self.locate_texture(handle);
+        };
+
+        let resampled = self.raster.resampled.get_mut(&key)?;
+        resampled.last_used = self.raster.frame;
+
+        self.atlas.locate(&resampled.picture)
+    }
+
+    /// Returns the texture of a picture in its own size.
+    #[cfg(feature = "image")]
+    fn locate_texture(
+        &mut self,
+        handle: &core::image::Handle,
+    ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
+        use crate::image::raster::Memory;
+
+        let Memory::Device {
+            entry, bind_group, ..
+        } = self.raster.cache.draw(handle)?
+        else {
+            return None;
+        };
+
+        Some((entry, bind_group.as_ref().or(self.atlas.bind_group())?))
     }
 
     #[cfg(feature = "svg")]
@@ -525,7 +551,17 @@ impl Cache {
                         self.worker.upload(&handle, image);
                     } else {
                         let _ = self.raster.pending.remove(&handle.id());
-                        self.raster.cache.insert(&handle, Memory::Host(image));
+
+                        // It may have been loaded at once in the meantime, and
+                        // somebody may hold on to that texture
+                        if !matches!(
+                            self.raster.cache.get_mut(&handle),
+                            Some(Memory::Device { .. })
+                        ) {
+                            self.raster
+                                .cache
+                                .insert(&handle, Memory::Host(image));
+                        }
                     }
                 }
                 worker::Work::Resampled {
