@@ -1880,7 +1880,8 @@ impl SctkState {
         ignore_children: bool,
     ) -> Option<Result<(), Infallible>> {
         let Some(to_destroy) = self.popmgr.popup_id(id) else {
-            if self.pending_popup.take().is_none_or(|p_id| p_id.0.id != id) {
+            // Another popup may be waiting, such as the next submenu of a menu. It stays.
+            if self.pending_popup.take_if(|(p, _)| p.id == id).is_none() {
                 log::warn!(
                     "Destroyed popup does not exist. {id:?}, existing: {:?}",
                     self.popmgr.popups().map(|p| p.data.id).collect::<Vec<_>>()
