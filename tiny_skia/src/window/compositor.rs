@@ -155,6 +155,12 @@ pub fn present(
 ) -> Result<(), compositor::SurfaceError> {
     let physical_size = viewport.physical_size();
 
+    // Drawing with another size than the one of the buffer would go wrong. The
+    // shell configures the surface again and asks for another frame.
+    if !is_configured_for(&surface.clip_mask, physical_size) {
+        return Err(compositor::SurfaceError::Outdated);
+    }
+
     let mut buffer = surface
         .window
         .buffer_mut()
@@ -244,6 +250,12 @@ pub fn present(
     buffer
         .present_with_damage(&presented_damage)
         .map_err(|_| compositor::SurfaceError::Lost)
+}
+
+/// Returns whether the surface with the given clip mask was configured with the
+/// given size. The clip mask is always as large as the buffers of its surface.
+fn is_configured_for(clip_mask: &tiny_skia::Mask, size: Size<u32>) -> bool {
+    clip_mask.width() == size.width && clip_mask.height() == size.height
 }
 
 /// Converts damage in logical coordinates to the pixels it touches.
@@ -370,6 +382,21 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[test]
+    fn a_surface_of_another_size_is_not_drawn_to() {
+        let clip_mask = tiny_skia::Mask::new(1536, 960).unwrap();
+        let fits = |width, height| {
+            is_configured_for(&clip_mask, Size::new(width, height))
+        };
+
+        assert!(fits(1536, 960));
+        // The buffer would be too small
+        assert!(!fits(1920, 1200));
+        // The buffer would be large enough, but its rows have another length
+        assert!(!fits(1280, 800));
+        assert!(!fits(960, 1536));
     }
 
     #[test]
