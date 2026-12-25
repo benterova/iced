@@ -48,6 +48,7 @@ impl Editor {
         Weak {
             raw: Arc::downgrade(editor),
             bounds: editor.bounds,
+            size: Pixels(self.buffer().metrics().font_size),
         }
     }
 
@@ -693,6 +694,8 @@ pub struct Weak {
     raw: sync::Weak<Internal>,
     /// The bounds of the [`Editor`].
     pub bounds: Size,
+    /// The text size of the [`Editor`].
+    pub size: Pixels,
 }
 
 impl Weak {

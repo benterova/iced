@@ -466,3 +466,215 @@ impl renderer::Headless for Renderer {
         window::compositor::screenshot(self, &viewport, background_color)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::text::{
+        Alignment, Ellipsize, LineHeight, Paragraph as _, Shaping, Text,
+        Wrapping,
+    };
+    use crate::core::{Renderer as _, alignment};
+    use crate::graphics::text;
+
+    use std::borrow::Cow;
+
+    const FONT: Font = Font::with_name("Fira Sans");
+
+    fn load_font() {
+        text::font_system()
+            .write()
+            .expect("Write font system")
+            .load_font(Cow::Borrowed(include_bytes!(
+                "../../graphics/fonts/FiraSans-Regular.ttf"
+            )));
+    }
+
+    fn paragraph(content: &str, size: f32) -> Paragraph {
+        Paragraph::with_text(Text {
+            content,
+            bounds: Size::INFINITE,
+            size: Pixels(size),
+            line_height: LineHeight::Relative(1.0),
+            font: FONT,
+            align_x: Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::None,
+            ellipsize: Ellipsize::None,
+        })
+    }
+
+    struct Screen {
+        viewport: Viewport,
+        pixels: tiny_skia::Pixmap,
+        clip_mask: tiny_skia::Mask,
+    }
+
+    impl Screen {
+        fn new(width: u32, height: u32, scale_factor: f64) -> Self {
+            let mut pixels = tiny_skia::Pixmap::new(width, height).unwrap();
+            pixels.fill(tiny_skia::Color::WHITE);
+
+            Self {
+                viewport: Viewport::with_physical_size(
+                    Size::new(width, height),
+                    scale_factor,
+                ),
+                pixels,
+                clip_mask: tiny_skia::Mask::new(width, height).unwrap(),
+            }
+        }
+
+        fn bounds(&self) -> Rectangle {
+            Rectangle::with_size(self.viewport.logical_size())
+        }
+
+        fn draw(&mut self, renderer: &mut Renderer, damage: &[Rectangle]) {
+            renderer.draw(
+                &mut self.pixels.as_mut(),
+                &mut self.clip_mask,
+                &self.viewport,
+                damage,
+                Color::WHITE,
+            );
+        }
+
+        /// Returns the first pixel that is not the same on the other screen.
+        fn difference(&self, other: &Self) -> Option<(usize, usize)> {
+            let width = self.pixels.width() as usize;
+
+            self.pixels
+                .pixels()
+                .iter()
+                .zip(other.pixels.pixels())
+                .position(|(a, b)| a != b)
+                .map(|i| (i % width, i / width))
+        }
+
+        /// Returns the area with letters, in pixels.
+        fn ink(&self) -> Option<Rectangle> {
+            let width = self.pixels.width() as usize;
+            let white =
+                tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255)
+                    .unwrap();
+
+            self.pixels
+                .pixels()
+                .iter()
+                .enumerate()
+                .filter(|(_, pixel)| **pixel != white)
+                .map(|(i, _)| {
+                    Rectangle::new(
+                        Point::new((i % width) as f32, (i / width) as f32),
+                        Size::new(1.0, 1.0),
+                    )
+                })
+                .reduce(|a, b| a.union(&b))
+        }
+    }
+
+    #[test]
+    fn scrolled_letters_leave_nothing_behind() {
+        load_font();
+
+        for scale_factor in [1.0, 1.25, 1.5, 2.0] {
+            for size in [10.0, 14.0, 20.0, 32.0] {
+                // These reach outside of their box on each side
+                let texts = ["\u{018F}J \u{0191}", "\u{0191}g\u{00C5}\u{0187}"]
+                    .map(|content| paragraph(content, size));
+
+                let mut renderer = Renderer::new(FONT, Pixels(size));
+                let mut screen = Screen::new(300, 300, scale_factor);
+                let bounds = screen.bounds();
+
+                let frame = |renderer: &mut Renderer, scroll: f32| {
+                    renderer.reset(bounds);
+                    for (i, text) in texts.iter().enumerate() {
+                        core::text::Renderer::fill_paragraph(
+                            renderer,
+                            text,
+                            Point::new(
+                                20.3 + 0.35 * scroll,
+                                90.0 * (i + 1) as f32 / scale_factor as f32
+                                    - scroll,
+                            ),
+                            Color::BLACK,
+                            bounds,
+                        );
+                    }
+                    renderer.layers().to_vec()
+                };
+
+                let mut previous = frame(&mut renderer, 0.0);
+                screen.draw(&mut renderer, &[bounds]);
+
+                for step in 1..12 {
+                    let current = frame(&mut renderer, step as f32 * 3.7);
+                    let regions: Vec<_> = previous
+                        .iter()
+                        .zip(&current)
+                        .flat_map(|(a, b)| Layer::damage(a, b))
+                        .collect();
+
+                    // Only the texts are drawn again, not everything
+                    assert!(
+                        regions.iter().map(Rectangle::area).sum::<f32>()
+                            < bounds.area()
+                    );
+
+                    // Not grouped, so that every region has to be large enough
+                    for region in regions
+                        .iter()
+                        .filter_map(|region| region.intersection(&bounds))
+                    {
+                        screen.draw(&mut renderer, &[region]);
+                    }
+
+                    let mut expected = Screen::new(300, 300, scale_factor);
+                    expected.draw(&mut renderer, &[bounds]);
+
+                    assert_eq!(
+                        screen.difference(&expected),
+                        None,
+                        "size {size}, scale {scale_factor}, step {step}"
+                    );
+
+                    previous = current;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_next_to_a_text_does_not_cut_its_letters() {
+        load_font();
+
+        let text = paragraph("\u{0191}", 32.0);
+        let mut renderer = Renderer::new(FONT, Pixels(32.0));
+        let mut screen = Screen::new(100, 100, 1.0);
+        let bounds = screen.bounds();
+
+        renderer.reset(bounds);
+        core::text::Renderer::fill_paragraph(
+            &mut renderer,
+            &text,
+            Point::new(40.0, 30.0),
+            Color::BLACK,
+            bounds,
+        );
+
+        screen.draw(&mut renderer, &[bounds]);
+        assert!(screen.ink().is_some_and(|ink| ink.x < 40.0));
+
+        let mut expected = Screen::new(100, 100, 1.0);
+        expected.draw(&mut renderer, &[bounds]);
+
+        // Ends where the box of the text begins
+        screen.draw(
+            &mut renderer,
+            &[Rectangle::new(Point::ORIGIN, Size::new(40.0, 100.0))],
+        );
+        assert_eq!(screen.difference(&expected), None);
+    }
+}

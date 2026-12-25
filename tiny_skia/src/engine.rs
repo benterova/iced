@@ -355,9 +355,11 @@ impl Engine {
                     return;
                 };
 
-                let physical_bounds =
-                    Rectangle::new(*position, paragraph.min_bounds)
-                        * transformation;
+                let physical_bounds = text::ink_bounds(
+                    Rectangle::new(*position, paragraph.min_bounds),
+                    paragraph.max_size,
+                    transformation,
+                );
 
                 if !clip_bounds.intersects(&physical_bounds) {
                     return;
@@ -395,8 +397,11 @@ impl Engine {
                     return;
                 };
 
-                let physical_bounds =
-                    Rectangle::new(*position, editor.bounds) * transformation;
+                let physical_bounds = text::ink_bounds(
+                    Rectangle::new(*position, editor.bounds),
+                    editor.size,
+                    transformation,
+                );
 
                 if !clip_bounds.intersects(&physical_bounds) {
                     return;

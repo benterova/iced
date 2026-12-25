@@ -7,6 +7,7 @@ use crate::graphics::damage;
 use crate::graphics::layer;
 use crate::graphics::text::{Editor, Paragraph, Raw, Text};
 use crate::graphics::{self, Image};
+use crate::text;
 
 use std::sync::Arc;
 
@@ -244,8 +245,9 @@ impl Layer {
             |item| {
                 item.as_slice()
                     .iter()
-                    .filter_map(Text::visible_bounds)
-                    .map(|bounds| bounds * item.transformation())
+                    .filter_map(|text| {
+                        text::damage(text, item.transformation())
+                    })
                     .collect()
             },
             |text_a, text_b| {

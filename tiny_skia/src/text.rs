@@ -1,6 +1,7 @@
 use crate::core::alignment;
 use crate::core::text::{Alignment, Shaping};
 use crate::core::{Color, Font, Pixels, Point, Rectangle, Transformation};
+use crate::graphics::text::Text;
 use crate::graphics::text::cache::{self, Cache};
 use crate::graphics::text::editor;
 use crate::graphics::text::font_system;
@@ -10,6 +11,67 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map;
+
+/// Returns the area that the letters of a text may touch.
+///
+/// Letters such as "J" reach outside of the box of their text. In the fonts we
+/// use, none does by more than a fifth of the text size, a slanted fraction bar
+/// by a quarter. One more pixel is needed for antialiasing and rounding.
+pub fn ink_bounds(
+    bounds: Rectangle,
+    size: Pixels,
+    transformation: Transformation,
+) -> Rectangle {
+    (bounds.expand(size.0 / 4.0) * transformation).expand(1.0)
+}
+
+/// Returns the area that has to be drawn again when the given text changes.
+pub fn damage(
+    text: &Text,
+    transformation: Transformation,
+) -> Option<Rectangle> {
+    let (bounds, size, clip_bounds, transformation) = match text {
+        Text::Paragraph {
+            paragraph,
+            position,
+            clip_bounds,
+            transformation: local_transformation,
+            ..
+        } => (
+            Rectangle::new(*position, paragraph.min_bounds),
+            paragraph.max_size,
+            *clip_bounds,
+            transformation * *local_transformation,
+        ),
+        Text::Editor {
+            editor,
+            position,
+            clip_bounds,
+            transformation: local_transformation,
+            ..
+        } => (
+            Rectangle::new(*position, editor.bounds),
+            editor.size,
+            *clip_bounds,
+            transformation * *local_transformation,
+        ),
+        Text::Cached {
+            size, clip_bounds, ..
+        } => (text.visible_bounds()?, *size, *clip_bounds, transformation),
+        // Always cut off at its clip bounds
+        Text::Raw { .. } => {
+            return text.visible_bounds().map(|bounds| bounds * transformation);
+        }
+    };
+
+    // There are no letters
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return None;
+    }
+
+    ink_bounds(bounds, size, transformation)
+        .intersection(&(clip_bounds * transformation))
+}
 
 #[derive(Debug)]
 pub struct Pipeline {

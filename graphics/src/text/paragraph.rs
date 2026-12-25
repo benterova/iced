@@ -33,6 +33,7 @@ struct Internal {
     align_y: alignment::Vertical,
     bounds: Size,
     min_bounds: Size,
+    max_size: Pixels,
     ellipsize: Ellipsize,
     version: text::Version,
 }
@@ -59,6 +60,7 @@ impl Paragraph {
         Weak {
             raw: Arc::downgrade(paragraph),
             min_bounds: paragraph.min_bounds,
+            max_size: paragraph.max_size,
             align_x: paragraph.align_x,
             align_y: paragraph.align_y,
         }
@@ -112,6 +114,7 @@ impl core::text::Paragraph for Paragraph {
             wrapping: text.wrapping,
             bounds: text.bounds,
             min_bounds,
+            max_size: text.size,
             version: font_system.version(),
         }))
     }
@@ -175,6 +178,12 @@ impl core::text::Paragraph for Paragraph {
         let min_bounds =
             text::align(&mut buffer, font_system.raw(), text.align_x);
 
+        let max_size = text
+            .content
+            .iter()
+            .filter_map(|span| span.size)
+            .fold(text.size, |a, b| Pixels(a.0.max(b.0)));
+
         Self(Arc::new(Internal {
             buffer,
             font: text.font,
@@ -185,6 +194,7 @@ impl core::text::Paragraph for Paragraph {
             wrapping: text.wrapping,
             bounds: text.bounds,
             min_bounds,
+            max_size,
             version: font_system.version(),
         }))
     }
@@ -528,6 +538,7 @@ impl Default for Internal {
             align_y: alignment::Vertical::Top,
             bounds: Size::ZERO,
             min_bounds: Size::ZERO,
+            max_size: Pixels(1.0),
             version: text::Version::default(),
         }
     }
@@ -539,6 +550,8 @@ pub struct Weak {
     raw: sync::Weak<Internal>,
     /// The minimum bounds of the [`Paragraph`].
     pub min_bounds: Size,
+    /// The size of the largest text of the [`Paragraph`].
+    pub max_size: Pixels,
     /// The horizontal alignment of the [`Paragraph`].
     pub align_x: Alignment,
     /// The vertical alignment of the [`Paragraph`].
