@@ -418,3 +418,43 @@ impl<T> Item<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Size;
+
+    #[test]
+    fn scrolled_raw_text_damages_the_place_where_it_is_drawn() {
+        let layer = |scroll: f32| {
+            let mut layer = Layer {
+                bounds: Rectangle::with_size(Size::new(400.0, 300.0)),
+                ..Layer::default()
+            };
+
+            layer.draw_text_raw(
+                Raw {
+                    buffer: std::sync::Weak::new(),
+                    position: Point::new(10.0, 500.0),
+                    color: Color::BLACK,
+                    clip_bounds: Rectangle::new(
+                        Point::new(10.0, 500.0),
+                        Size::new(100.0, 40.0),
+                    ),
+                },
+                Transformation::translate(0.0, -scroll),
+            );
+
+            layer
+        };
+
+        let at =
+            |y| Rectangle::new(Point::new(10.0, y), Size::new(100.0, 40.0));
+
+        // Both the old and the new place are drawn again
+        assert_eq!(
+            Layer::damage(&layer(400.0), &layer(450.0)),
+            [at(100.0), at(50.0)]
+        );
+    }
+}

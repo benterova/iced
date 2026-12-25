@@ -112,7 +112,10 @@ impl Text {
                 };
                 bounds.intersection(clip_bounds)
             }
-            Text::Raw { raw, .. } => Some(raw.clip_bounds),
+            Text::Raw {
+                raw,
+                transformation,
+            } => Some(raw.clip_bounds * *transformation),
         }
     }
 }
@@ -476,5 +479,38 @@ mod tests {
         // The same static font is not loaded twice
         load();
         assert!(Arc::ptr_eq(&second, &font_database()));
+    }
+    #[test]
+    fn raw_text_is_visible_where_its_transformation_puts_it() {
+        let text = |transformation| Text::Raw {
+            raw: Raw {
+                buffer: Weak::new(),
+                position: Point::new(10.0, 200.0),
+                color: Color::BLACK,
+                clip_bounds: Rectangle::new(
+                    Point::new(10.0, 200.0),
+                    Size::new(100.0, 40.0),
+                ),
+            },
+            transformation,
+        };
+
+        // Scrolled
+        assert_eq!(
+            text(Transformation::translate(0.0, -150.0)).visible_bounds(),
+            Some(Rectangle::new(
+                Point::new(10.0, 50.0),
+                Size::new(100.0, 40.0)
+            ))
+        );
+
+        // Scaled
+        assert_eq!(
+            text(Transformation::scale(2.0)).visible_bounds(),
+            Some(Rectangle::new(
+                Point::new(20.0, 400.0),
+                Size::new(200.0, 80.0)
+            ))
+        );
     }
 }
