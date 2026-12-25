@@ -47,6 +47,10 @@ type ColorFilter = Option<[u8; 4]>;
 impl Cache {
     /// Load svg
     pub fn load(&mut self, handle: &svg::Handle) -> &Svg {
+        // Measuring counts as a use. Otherwise the icons outside of the view are
+        // read from disk again each time the interface is rebuilt.
+        let _ = self.svg_hits.insert(handle.id());
+
         if self.svgs.contains_key(&handle.id()) {
             return self.svgs.get(&handle.id()).unwrap();
         }
