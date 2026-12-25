@@ -430,8 +430,8 @@ struct Internal {
 
 /// Whether the cursor is where a finger touched the screen.
 ///
-/// A finger does not hover, so it must not open a [`Tooltip`]. The cursor stays
-/// where the finger was lifted, until a mouse moves it.
+/// A finger does not hover, so it must not open a [`Tooltip`]: neither while it is
+/// down, nor with the click that follows a tap that no widget answered.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Finger {
     last_event: Option<Instant>,
