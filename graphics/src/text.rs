@@ -179,9 +179,17 @@ impl FontSystem {
             }
         }
 
-        let _ = self.raw.db_mut().load_font_source(
-            cosmic_text::fontdb::Source::Binary(Arc::new(bytes.into_owned())),
-        );
+        // Fonts embedded in the program are used in place, not copied
+        let source = match bytes {
+            Cow::Borrowed(bytes) => {
+                cosmic_text::fontdb::Source::Binary(Arc::new(bytes))
+            }
+            Cow::Owned(bytes) => {
+                cosmic_text::fontdb::Source::Binary(Arc::new(bytes))
+            }
+        };
+
+        let _ = self.raw.db_mut().load_font_source(source);
 
         self.version = Version(self.version.0 + 1);
     }
