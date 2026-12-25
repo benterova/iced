@@ -1,12 +1,14 @@
 use crate::core::{self, Size};
 use crate::graphics::Shell;
 use crate::image::atlas::{self, Atlas, Picture};
+#[cfg(feature = "image")]
+use crate::image::usage;
 
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
 use worker::Worker;
 
 #[cfg(feature = "image")]
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 #[cfg(feature = "image")]
 use std::collections::HashMap;
 
@@ -41,7 +43,7 @@ impl Cache {
                 cache: crate::image::raster::Cache::default(),
                 pending: HashMap::new(),
                 resampled: FxHashMap::default(),
-                resampled_hits: FxHashSet::default(),
+                frame: 0,
                 should_trim: false,
                 belt: wgpu::util::StagingBelt::new(
                     device.clone(),
@@ -107,11 +109,15 @@ impl Cache {
     ) -> Result<core::image::Allocation, core::image::Error> {
         use crate::image::raster::Memory;
 
-        if !self.raster.cache.contains(handle) {
+        if matches!(
+            self.raster.cache.get_mut(handle),
+            None | Some(Memory::Measured(_))
+        ) {
             self.raster.cache.insert(handle, Memory::load(handle));
         }
 
         match self.raster.cache.get_mut(handle).unwrap() {
+            Memory::Measured(_) => Err(core::image::Error::Empty),
             Memory::Host(image) => {
                 let mut encoder = device.create_command_encoder(
                     &wgpu::CommandEncoderDescriptor {
@@ -204,7 +210,7 @@ impl Cache {
     #[cfg(feature = "svg")]
     pub fn measure_svg(&mut self, handle: &core::svg::Handle) -> Size<u32> {
         // TODO: Concurrency
-        self.vector.load(handle).viewport_dimensions()
+        self.vector.measure(handle)
     }
 
     #[cfg(feature = "image")]
@@ -221,23 +227,25 @@ impl Cache {
 
         self.receive();
 
-        let memory = load_image(
+        let dimensions = load_image(
             &mut self.raster.cache,
             &mut self.raster.pending,
             #[cfg(not(target_arch = "wasm32"))]
             &self.worker,
             handle,
             None,
-        )?;
+        )?
+        .dimensions();
 
-        if let Some(target) = downsample_target(memory.dimensions(), bounds) {
+        if let Some(target) = downsample_target(dimensions, bounds) {
             let key = (handle.id(), target.width, target.height);
 
             if !self.raster.resampled.contains_key(&key) {
+                let memory = self.raster.cache.draw(handle)?;
                 let image = memory.host().or_else(|| load(handle).ok())?;
                 let image = downsample(&image, target);
 
-                let entry = self.atlas.upload_picture(
+                let picture = self.atlas.upload_picture(
                     device,
                     encoder,
                     belt,
@@ -246,14 +254,32 @@ impl Cache {
                     &image,
                 )?;
 
-                let _ = self.raster.resampled.insert(key, entry);
+                // The small copy is enough from now on
+                if let Memory::Host(_) = memory {
+                    *memory = Memory::Measured(dimensions);
+                }
+
+                let _ = self.raster.resampled.insert(
+                    key,
+                    Resampled {
+                        picture,
+                        last_used: self.raster.frame,
+                    },
+                );
                 self.raster.should_trim = true;
             }
 
-            let _ = self.raster.resampled_hits.insert(key);
+            let resampled = self.raster.resampled.get_mut(&key)?;
+            resampled.last_used = self.raster.frame;
 
-            return self.atlas.locate(self.raster.resampled.get(&key)?);
+            return self.atlas.locate(&resampled.picture);
         }
+
+        if let Some(Memory::Measured(_)) = self.raster.cache.get_mut(handle) {
+            self.raster.cache.insert(handle, Memory::load(handle));
+        }
+
+        let memory = self.raster.cache.draw(handle)?;
 
         if let Memory::Device {
             entry, bind_group, ..
@@ -342,21 +368,29 @@ impl Cache {
                 self.worker.drop(_bind_group);
             });
 
-            if self.raster.should_trim {
-                let hits = &self.raster.resampled_hits;
-                let atlas = &mut self.atlas;
+            let frame = self.raster.frame;
+            self.raster.frame += 1;
 
-                self.raster.resampled.retain(|key, entry| {
-                    let retain = hits.contains(key);
-
-                    if !retain {
-                        atlas.remove_picture(entry);
-                    }
-
-                    retain
-                });
-                self.raster.resampled_hits.clear();
+            if self.raster.should_trim
+                || frame.is_multiple_of(usage::TRIM_INTERVAL)
+            {
                 self.raster.should_trim = false;
+
+                let items =
+                    self.raster.resampled.iter().map(|(key, resampled)| {
+                        usage::Item {
+                            key: *key,
+                            last_used: resampled.last_used,
+                            size: resampled.picture.size(),
+                        }
+                    });
+
+                for key in usage::expired(items, frame, MAX_RESAMPLED) {
+                    if let Some(resampled) = self.raster.resampled.remove(&key)
+                    {
+                        self.atlas.remove_picture(&resampled.picture);
+                    }
+                }
             }
         }
 
@@ -431,10 +465,21 @@ impl Drop for Cache {
 struct Raster {
     cache: crate::image::raster::Cache,
     pending: HashMap<core::image::Id, Vec<Callback>>,
-    resampled: FxHashMap<(core::image::Id, u32, u32), Picture>,
-    resampled_hits: FxHashSet<(core::image::Id, u32, u32)>,
+    resampled: FxHashMap<(core::image::Id, u32, u32), Resampled>,
+    frame: u64,
     should_trim: bool,
     belt: wgpu::util::StagingBelt,
+}
+
+/// The number of bytes of resampled pictures to keep in the atlas, 200 thumbnails of
+/// 72 by 72 pixels.
+#[cfg(feature = "image")]
+const MAX_RESAMPLED: usize = 4 * 1024 * 1024;
+
+#[cfg(feature = "image")]
+struct Resampled {
+    picture: Picture,
+    last_used: u64,
 }
 
 #[cfg(feature = "image")]

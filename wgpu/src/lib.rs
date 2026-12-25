@@ -1238,4 +1238,48 @@ mod tests {
         drop(renderer);
         assert!(has_targets(&other));
     }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_icon_that_left_the_view_is_not_read_again() {
+        use crate::core::svg::{Handle, Renderer as _, Svg};
+
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+
+        let size = Size::new(48, 48);
+        let bounds = Rectangle::with_size(Size::new(48.0, 48.0));
+        let path = std::env::temp_dir()
+            .join(format!("iced_wgpu_icon_{}.svg", std::process::id()));
+        let icon = |color: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='16' \
+                height='16'><rect width='16' height='16' \
+                fill='{color}'/></svg>"
+            )
+        };
+
+        std::fs::write(&path, icon("red")).expect("Write icon");
+        let handle = Handle::from_path(&path);
+        let draw = |renderer: &mut Renderer, handle: Handle| {
+            capture(renderer, size, |renderer| {
+                renderer.draw_svg(Svg::new(handle), bounds, bounds);
+            })
+        };
+        let first = draw(&mut renderer, handle.clone());
+
+        std::fs::remove_file(&path).expect("Remove icon");
+
+        // Other icons come into the view
+        for i in 0..20 {
+            let other = Handle::from_memory(
+                icon(&format!("#0000{i:02x}")).into_bytes(),
+            );
+            let _ = draw(&mut renderer, other);
+        }
+
+        assert_eq!(renderer.measure_svg(&handle), Size::new(16, 16));
+        assert!(draw(&mut renderer, handle) == first);
+    }
 }

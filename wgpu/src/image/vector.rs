@@ -2,10 +2,11 @@ use crate::core::svg;
 use crate::core::{Color, Size};
 use crate::graphics::text;
 use crate::image::atlas::{Atlas, Picture};
+use crate::image::usage;
 
 use resvg::tiny_skia;
 use resvg::usvg;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::fs;
 use std::panic;
 
@@ -13,6 +14,8 @@ use std::panic;
 pub enum Svg {
     /// Parsed svg
     Loaded(usvg::Tree),
+    /// Parsed before, only the viewport is still known
+    Measured(Size<u32>),
     /// Svg not found or failed to parse
     NotFound,
 }
@@ -26,32 +29,61 @@ impl Svg {
 
                 Size::new(size.width() as u32, size.height() as u32)
             }
+            Svg::Measured(size) => *size,
             Svg::NotFound => Size::new(1, 1),
         }
     }
 }
 
+/// The number of parsed svgs to keep. Only drawing one at a new size needs them.
+const MAX_TREES: usize = 256;
+
+/// The number of bytes to keep in the atlas, 200 icons of 50 by 50 pixels.
+const MAX_RASTERIZED: usize = 2 * 1024 * 1024;
+
 /// Caches svg vector and raster data
 #[derive(Debug, Default)]
 pub struct Cache {
-    svgs: FxHashMap<u64, Svg>,
-    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), Picture>,
-    svg_hits: FxHashSet<u64>,
-    rasterized_hits: FxHashSet<(u64, u32, u32, ColorFilter)>,
+    svgs: FxHashMap<u64, Used<Svg>>,
+    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), Used<Picture>>,
+    frame: u64,
     should_trim: bool,
+}
+
+#[derive(Debug)]
+struct Used<T> {
+    value: T,
+    last_used: u64,
 }
 
 type ColorFilter = Option<[u8; 4]>;
 
 impl Cache {
-    /// Load svg
-    pub fn load(&mut self, handle: &svg::Handle) -> &Svg {
-        // Measuring counts as a use. Otherwise the icons outside of the view are
-        // read from disk again each time the interface is rebuilt.
-        let _ = self.svg_hits.insert(handle.id());
+    /// Returns the viewport width and height of an svg.
+    ///
+    /// Layout asks for every svg, also for those outside of the view.
+    pub fn measure(&mut self, handle: &svg::Handle) -> Size<u32> {
+        if let Some(svg) = self.svgs.get_mut(&handle.id()) {
+            svg.last_used = self.frame;
 
-        if self.svgs.contains_key(&handle.id()) {
-            return self.svgs.get(&handle.id()).unwrap();
+            return svg.value.viewport_dimensions();
+        }
+
+        self.load(handle).viewport_dimensions()
+    }
+
+    /// Load svg
+    fn load(&mut self, handle: &svg::Handle) -> &Svg {
+        let is_loaded = self
+            .svgs
+            .get(&handle.id())
+            .is_some_and(|svg| !matches!(svg.value, Svg::Measured(_)));
+
+        if is_loaded {
+            let svg = self.svgs.get_mut(&handle.id()).unwrap();
+            svg.last_used = self.frame;
+
+            return &svg.value;
         }
 
         let options = usvg::Options {
@@ -77,8 +109,14 @@ impl Cache {
 
         self.should_trim = true;
 
-        let _ = self.svgs.insert(handle.id(), svg);
-        self.svgs.get(&handle.id()).unwrap()
+        let _ = self.svgs.insert(
+            handle.id(),
+            Used {
+                value: svg,
+                last_used: self.frame,
+            },
+        );
+        &self.svgs.get(&handle.id()).unwrap().value
     }
 
     /// Load svg and upload raster data
@@ -108,10 +146,10 @@ impl Cache {
         // as heck. A GPU rasterizer like `pathfinder` may perform better.
         // It would be cool to be able to smooth resize the `svg` example.
         if self.rasterized.contains_key(&key) {
-            let _ = self.svg_hits.insert(id);
-            let _ = self.rasterized_hits.insert(key);
+            let picture = self.rasterized.get_mut(&key)?;
+            picture.last_used = self.frame;
 
-            return self.rasterized.get(&key);
+            return Some(&picture.value);
         }
 
         match self.load(handle) {
@@ -177,39 +215,62 @@ impl Cache {
 
                 log::debug!("allocating {id} {width}x{height}");
 
-                let _ = self.svg_hits.insert(id);
-                let _ = self.rasterized_hits.insert(key);
-                let _ = self.rasterized.insert(key, allocation);
+                let _ = self.rasterized.insert(
+                    key,
+                    Used {
+                        value: allocation,
+                        last_used: self.frame,
+                    },
+                );
                 self.should_trim = true;
 
-                self.rasterized.get(&key)
+                self.rasterized.get(&key).map(|picture| &picture.value)
             }
-            Svg::NotFound => None,
+            Svg::Measured(_) | Svg::NotFound => None,
         }
     }
 
-    /// Load svg and upload raster data
+    /// Drops what was not used for a while, and the oldest if there is too much
     pub fn trim(&mut self, atlas: &mut Atlas) {
-        if !self.should_trim {
+        let frame = self.frame;
+        self.frame += 1;
+
+        if !self.should_trim && !frame.is_multiple_of(usage::TRIM_INTERVAL) {
             return;
         }
-
-        let svg_hits = &self.svg_hits;
-        let rasterized_hits = &self.rasterized_hits;
-
-        self.svgs.retain(|k, _| svg_hits.contains(k));
-        self.rasterized.retain(|k, entry| {
-            let retain = rasterized_hits.contains(k);
-
-            if !retain {
-                atlas.remove_picture(entry);
-            }
-
-            retain
-        });
-        self.svg_hits.clear();
-        self.rasterized_hits.clear();
         self.should_trim = false;
+
+        self.svgs
+            .retain(|_, svg| frame - svg.last_used <= usage::MAX_AGE);
+
+        let trees = self
+            .svgs
+            .iter()
+            .filter(|(_, svg)| matches!(svg.value, Svg::Loaded(_)))
+            .map(|(id, svg)| usage::Item {
+                key: *id,
+                last_used: svg.last_used,
+                size: 1,
+            });
+
+        for id in usage::expired(trees, frame, MAX_TREES) {
+            if let Some(svg) = self.svgs.get_mut(&id) {
+                svg.value = Svg::Measured(svg.value.viewport_dimensions());
+            }
+        }
+
+        let rasterized =
+            self.rasterized.iter().map(|(key, picture)| usage::Item {
+                key: *key,
+                last_used: picture.last_used,
+                size: picture.value.size(),
+            });
+
+        for key in usage::expired(rasterized, frame, MAX_RASTERIZED) {
+            if let Some(picture) = self.rasterized.remove(&key) {
+                atlas.remove_picture(&picture.value);
+            }
+        }
     }
 }
 
@@ -217,6 +278,7 @@ impl std::fmt::Debug for Svg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Svg::Loaded(_) => write!(f, "Svg::Loaded"),
+            Svg::Measured(_) => write!(f, "Svg::Measured"),
             Svg::NotFound => write!(f, "Svg::NotFound"),
         }
     }

@@ -2,6 +2,7 @@ pub(crate) mod cache;
 pub(crate) use cache::Cache;
 
 mod atlas;
+mod usage;
 
 #[cfg(feature = "image")]
 mod raster;

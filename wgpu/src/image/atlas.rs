@@ -39,6 +39,15 @@ pub struct Picture {
     pub bind_group: Option<Arc<wgpu::BindGroup>>,
 }
 
+impl Picture {
+    /// The number of bytes of its pixels.
+    pub fn size(&self) -> usize {
+        let Size { width, height } = self.entry.size();
+
+        width as usize * height as usize * 4
+    }
+}
+
 #[derive(Debug)]
 struct Texture {
     raw: wgpu::Texture,
