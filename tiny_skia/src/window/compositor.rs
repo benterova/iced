@@ -355,8 +355,7 @@ mod tests {
     use super::*;
 
     fn damage_of(regions: &[Rectangle]) -> Vec<(u32, u32, u32, u32)> {
-        let viewport =
-            Viewport::with_physical_size(Size::new(1200, 1920), 1.5);
+        let viewport = Viewport::with_physical_size(Size::new(1200, 1920), 1.5);
 
         presented_damage(regions, &viewport)
             .into_iter()
@@ -381,15 +380,15 @@ mod tests {
             [(16, 16, 16, 16)]
         );
         // Also when it is thinner than a pixel
-        assert_eq!(damage_of(&[region(11.0, 11.0, 0.5, 0.1)]), [(16, 16, 2, 1)]);
+        assert_eq!(
+            damage_of(&[region(11.0, 11.0, 0.5, 0.1)]),
+            [(16, 16, 2, 1)]
+        );
     }
 
     #[test]
     fn damage_stays_inside_of_the_surface() {
-        assert_eq!(
-            damage_of(&[Rectangle::INFINITE]),
-            [(0, 0, 1200, 1920)]
-        );
+        assert_eq!(damage_of(&[Rectangle::INFINITE]), [(0, 0, 1200, 1920)]);
         assert_eq!(
             damage_of(&[region(-10.0, -10.0, 20.0, 20.0)]),
             [(0, 0, 15, 15)]
