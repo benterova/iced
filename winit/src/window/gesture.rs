@@ -166,6 +166,12 @@ impl Gestures {
         Some(touch.position)
     }
 
+    /// The finger drags something now, and is no longer reported: it is neither a tap
+    /// nor a long press.
+    pub fn forget(&mut self) {
+        self.touch = None;
+    }
+
     /// A widget answered the long press. Returns the event that makes the widgets let
     /// go of the finger.
     pub fn take_finger(&mut self) -> Option<Event> {
@@ -290,6 +296,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_finger_that_drags_something_does_not_press_long() {
+        let start = Instant::now();
+        let mut gestures = Gestures::default();
+        let _ = gestures.follow(
+            &[down(3.0, 3.0)],
+            &[Status::Captured],
+            false,
+            start,
+        );
+        gestures.forget();
+        assert_eq!(gestures.deadline(), None);
+        assert_eq!(gestures.long_press(ms(start, 900)), None);
+
+        // The next touch counts again.
+        let _ = gestures.follow(
+            &[up(3.0, 3.0), down(3.0, 3.0)],
+            &[Status::Ignored; 2],
+            false,
+            ms(start, 1000),
+        );
+        assert!(gestures.deadline().is_some());
     }
 
     #[test]

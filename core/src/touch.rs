@@ -1,4 +1,5 @@
 //! Build touch events.
+use crate::time::{Duration, Instant};
 use crate::{Point, Rectangle, Size};
 
 /// A touch interaction.
@@ -85,6 +86,97 @@ pub enum Tap {
     Tapped,
 }
 
+/// A finger that is down on something it can pick up.
+///
+/// The same finger may be about to scroll. So it picks something up only when it
+/// rested for a moment, or when it moves on a handle, which is there for dragging.
+///
+/// A widget starts one when a finger is put down, asks for a redraw at the
+/// [`deadline`](Self::deadline), and gives every event to [`follow`](Self::follow).
+/// Once the finger holds something, capturing [`Event::FingerMoved`] keeps a
+/// scrollable from taking it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hold {
+    finger: Finger,
+    start: Point,
+    since: Instant,
+    is_handle: bool,
+}
+
+impl Hold {
+    /// How long a finger rests before it picks something up. This is less than what
+    /// counts as a long press.
+    pub const DELAY: Duration = Duration::from_millis(300);
+    /// How far a resting finger may wander. Beyond that a scrollable takes it.
+    pub const SLOP: f32 = 8.0;
+    /// The same on a handle.
+    pub const HANDLE_SLOP: f32 = 4.0;
+
+    /// A finger was put down.
+    pub fn new(
+        finger: Finger,
+        position: Point,
+        is_handle: bool,
+        now: Instant,
+    ) -> Self {
+        Self {
+            finger,
+            start: position,
+            since: now,
+            is_handle,
+        }
+    }
+
+    /// Where the finger was put down.
+    pub fn start(&self) -> Point {
+        self.start
+    }
+
+    /// When the finger has rested long enough.
+    pub fn deadline(&self) -> Instant {
+        self.since + Self::DELAY
+    }
+
+    /// Tells what the finger does by `now`. The `event` is one of touch, if any.
+    pub fn follow(&self, event: Option<&Event>, now: Instant) -> Held {
+        match event {
+            Some(Event::FingerMoved { id, position }) if *id == self.finger => {
+                let distance = self.start.distance(*position);
+
+                if self.is_handle && distance > Self::HANDLE_SLOP {
+                    return Held::PickedUp;
+                }
+                if distance > Self::SLOP {
+                    return Held::LetGo;
+                }
+            }
+            Some(
+                Event::FingerLifted { id, .. } | Event::FingerLost { id, .. },
+            ) if *id == self.finger => return Held::LetGo,
+            // Two fingers do something else.
+            Some(Event::FingerPressed { .. }) => return Held::LetGo,
+            _ => {}
+        }
+
+        if now >= self.deadline() {
+            Held::PickedUp
+        } else {
+            Held::Waiting
+        }
+    }
+}
+
+/// What a [`Hold`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// The finger rests, but not long enough.
+    Waiting,
+    /// The finger picks up what it is on.
+    PickedUp,
+    /// The finger is gone, or does something else.
+    LetGo,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +220,43 @@ mod tests {
         let _ = press.follow(&event(down), true);
         assert_eq!(press.follow(&event(lost), true), Tap::None);
         assert_eq!(press.follow(&event(up), true), Tap::None);
+    }
+
+    fn moved(x: f32) -> Event {
+        Event::FingerMoved {
+            id: ID,
+            position: Point::new(x, 0.0),
+        }
+    }
+
+    #[test]
+    fn a_resting_finger_picks_up() {
+        let now = Instant::now();
+        let hold = Hold::new(ID, POSITION, false, now);
+        let ms = |ms| now + Duration::from_millis(ms);
+        assert_eq!(hold.follow(None, ms(100)), Held::Waiting);
+        assert_eq!(hold.follow(Some(&moved(7.0)), ms(200)), Held::Waiting);
+        assert_eq!(hold.follow(None, hold.deadline()), Held::PickedUp);
+    }
+
+    #[test]
+    fn a_moving_finger_scrolls_unless_it_is_on_a_handle() {
+        let now = Instant::now();
+        let row = Hold::new(ID, POSITION, false, now);
+        assert_eq!(row.follow(Some(&moved(9.0)), now), Held::LetGo);
+        let handle = Hold::new(ID, POSITION, true, now);
+        assert_eq!(handle.follow(Some(&moved(3.0)), now), Held::Waiting);
+        assert_eq!(handle.follow(Some(&moved(5.0)), now), Held::PickedUp);
+    }
+
+    #[test]
+    fn a_finger_that_is_gone_lets_go() {
+        let now = Instant::now();
+        let hold = Hold::new(ID, POSITION, true, now);
+        assert_eq!(hold.follow(Some(&event(up)), now), Held::LetGo);
+        assert_eq!(hold.follow(Some(&event(lost)), now), Held::LetGo);
+        let second = down(Finger(4), POSITION);
+        assert_eq!(hold.follow(Some(&second), now), Held::LetGo);
     }
 
     #[test]

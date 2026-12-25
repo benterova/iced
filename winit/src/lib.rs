@@ -799,6 +799,7 @@ async fn run_instance<P>(
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
     let mut clipboard = Clipboard::unconnected();
     let mut cur_dnd_surface: Option<window::Id> = None;
+    let mut dnd_over: Option<window::Id> = None;
 
     let mut dnd_surface: Option<
         Arc<Box<dyn HasWindowHandle + Send + Sync + 'static>>,
@@ -1232,6 +1233,18 @@ async fn run_instance<P>(
                 platform_specific_handler
                     .update_subsurfaces(id, window.raw.rwh_06_window_handle());
                 draw_span.finish();
+
+                // The content may scroll below something that is dragged.
+                if dnd_over == Some(id) {
+                    let rectangles = interface.dnd_rectangles(
+                        window.prev_dnd_destination_rectangles_count,
+                        &window.renderer,
+                    );
+                    clipboard.register_dnd_destination(
+                        DndSurface(Arc::new(Box::new(window.raw.clone()))),
+                        rectangles.into_rectangles(),
+                    );
+                }
 
                 if let user_interface::State::Updated {
                     redraw_request,
@@ -1675,6 +1688,7 @@ async fn run_instance<P>(
 
                 match &e {
                     dnd::DndEvent::Offer(_, dnd::OfferEvent::Leave) => {
+                        dnd_over = None;
                         events.push((cur_dnd_surface, core::Event::Dnd(e)));
                         // XXX can't clear the dnd surface on leave because
                         // the data event comes after
@@ -1702,6 +1716,7 @@ async fn run_instance<P>(
                             },
                         );
                         cur_dnd_surface = window_id;
+                        dnd_over = window_id;
                         events.push((cur_dnd_surface, core::Event::Dnd(e)));
                     }
                     dnd::DndEvent::Offer(..) => {
@@ -1860,6 +1875,8 @@ async fn run_instance<P>(
                         eprintln!("No window");
                         continue;
                     };
+
+                    window.gestures.forget();
 
                     let state = &window.state;
                     let mut dnd_buffer = None;
