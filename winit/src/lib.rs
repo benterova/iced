@@ -1214,6 +1214,27 @@ async fn run_instance<P>(
                 };
                 interact_span.finish();
 
+                // The program was updated above, and the window may already have
+                // another size or scale than when this redraw began.
+                if window.surface_version != window.state.surface_version() {
+                    #[cfg(wayland_platform)]
+                    if !crate::subsurface_widget::is_subsurface(window_id) {
+                        platform_specific_handler.send_wayland(
+                            platform_specific::Action::ResizeWindow(id),
+                        );
+                    }
+
+                    let physical_size = window.state.physical_size();
+
+                    current_compositor.configure_surface(
+                        &mut window.surface,
+                        physical_size.width,
+                        physical_size.height,
+                    );
+
+                    window.surface_version = window.state.surface_version();
+                }
+
                 let draw_span = debug::draw(id);
                 interface.draw(
                     &mut window.renderer,
