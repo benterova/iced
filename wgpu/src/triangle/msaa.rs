@@ -2,6 +2,7 @@ use crate::core::{Size, Transformation};
 use crate::graphics;
 
 use std::num::NonZeroU64;
+use std::sync::atomic::{self, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone)]
@@ -12,7 +13,14 @@ pub struct Pipeline {
     constant_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     sample_count: u32,
-    targets: Arc<RwLock<Option<Targets>>>,
+    targets: Arc<SharedTargets>,
+}
+
+/// The targets of all windows. They are freed when no window draws meshes.
+#[derive(Debug, Default)]
+struct SharedTargets {
+    current: RwLock<Option<Targets>>,
+    users: AtomicUsize,
 }
 
 impl Pipeline {
@@ -127,8 +135,17 @@ impl Pipeline {
             constant_layout,
             texture_layout,
             sample_count: antialiasing.sample_count(),
-            targets: Arc::new(RwLock::new(None)),
+            targets: Arc::default(),
         }
+    }
+
+    #[cfg(all(test, feature = "image"))]
+    pub fn has_targets(&self) -> bool {
+        self.targets
+            .current
+            .read()
+            .expect("Read MSAA targets")
+            .is_some()
     }
 
     fn targets(
@@ -136,7 +153,8 @@ impl Pipeline {
         device: &wgpu::Device,
         region_size: Size<u32>,
     ) -> Targets {
-        let mut targets = self.targets.write().expect("Write MSAA targets");
+        let mut targets =
+            self.targets.current.write().expect("Write MSAA targets");
 
         match targets.as_mut() {
             Some(targets)
@@ -160,7 +178,7 @@ impl Pipeline {
         &self,
         encoder: &'a mut wgpu::CommandEncoder,
     ) -> wgpu::RenderPass<'a> {
-        let targets = self.targets.read().expect("Read MSAA targets");
+        let targets = self.targets.current.read().expect("Read MSAA targets");
         let targets = targets.as_ref().unwrap();
 
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -171,7 +189,8 @@ impl Pipeline {
                 resolve_target: Some(&targets.resolve),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                    // Only the resolved picture is read afterwards
+                    store: wgpu::StoreOp::Discard,
                 },
             })],
             depth_stencil_attachment: None,
@@ -211,7 +230,8 @@ impl Targets {
             sample_count,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TRANSIENT,
             view_formats: &[],
         });
 
@@ -265,6 +285,14 @@ pub struct State {
     ratio: wgpu::Buffer,
     constants: wgpu::BindGroup,
     last_ratio: Option<Ratio>,
+    targets: Arc<SharedTargets>,
+    is_user: bool,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl State {
@@ -295,6 +323,24 @@ impl State {
             ratio,
             constants,
             last_ratio: None,
+            targets: pipeline.targets.clone(),
+            is_user: false,
+        }
+    }
+
+    /// Frees the targets, unless another window draws meshes. They are created
+    /// again by the next frame with a mesh.
+    pub fn release(&mut self) {
+        if !self.is_user {
+            return;
+        }
+
+        self.is_user = false;
+
+        if self.targets.users.fetch_sub(1, atomic::Ordering::Relaxed) == 1
+            && let Ok(mut targets) = self.targets.current.write()
+        {
+            *targets = None;
         }
     }
 
@@ -306,6 +352,11 @@ impl State {
         pipeline: &Pipeline,
         region_size: Size<u32>,
     ) -> Transformation {
+        if !self.is_user {
+            self.is_user = true;
+            let _ = self.targets.users.fetch_add(1, atomic::Ordering::Relaxed);
+        }
+
         let targets = pipeline.targets(device, region_size);
 
         let ratio = Ratio {
@@ -360,6 +411,7 @@ impl State {
             1,
             &pipeline
                 .targets
+                .current
                 .read()
                 .expect("Read MSAA targets")
                 .as_ref()

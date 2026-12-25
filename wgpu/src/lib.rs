@@ -1175,4 +1175,67 @@ mod tests {
             }
         }
     }
+
+    fn triangle(
+        position: Point,
+        size: f32,
+        clip_bounds: Rectangle,
+    ) -> graphics::Mesh {
+        let vertex = |x, y| mesh::SolidVertex2D {
+            position: [position.x + x, position.y + y],
+            color: graphics::color::pack(Color::from_rgb(1.0, 0.5, 0.2)),
+        };
+
+        graphics::Mesh::Solid {
+            buffers: mesh::Indexed {
+                vertices: vec![
+                    vertex(0.0, 0.0),
+                    vertex(size, size * 0.3),
+                    vertex(size * 0.2, size),
+                ],
+                indices: vec![0, 1, 2],
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds,
+        }
+    }
+
+    #[test]
+    fn antialiasing_buffers_are_freed_and_created_again() {
+        use graphics::mesh::Renderer as _;
+
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+
+        let size = Size::new(400, 300);
+        let bounds = Rectangle::with_size(Size::new(400.0, 300.0));
+        let mesh = triangle(Point::new(50.0, 60.0), 100.0, bounds);
+        let has_targets = |renderer: &Renderer| {
+            renderer.engine.triangle_pipeline.has_msaa_targets()
+        };
+
+        let first = capture(&mut renderer, size, |renderer| {
+            renderer.draw_mesh(mesh.clone());
+        });
+        assert!(has_targets(&renderer));
+
+        let empty = capture(&mut renderer, size, |_| {});
+        assert!(!has_targets(&renderer));
+        assert!(first != empty);
+
+        let again = capture(&mut renderer, size, |renderer| {
+            renderer.draw_mesh(mesh);
+        });
+        assert!(first == again);
+
+        // Another window still needs them when this one is closed
+        let mut other =
+            Renderer::new(renderer.engine.clone(), Font::DEFAULT, Pixels(16.0));
+        let _ = capture(&mut other, size, |renderer| {
+            renderer.draw_mesh(triangle(Point::ORIGIN, 50.0, bounds));
+        });
+        drop(renderer);
+        assert!(has_targets(&other));
+    }
 }

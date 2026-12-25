@@ -132,6 +132,7 @@ pub struct State {
     msaa: Option<msaa::State>,
     layers: Vec<Layer>,
     prepare_layer: usize,
+    has_meshes: bool,
     storage: Storage,
 }
 
@@ -144,6 +145,7 @@ impl State {
                 .map(|pipeline| msaa::State::new(device, pipeline)),
             layers: Vec::new(),
             prepare_layer: 0,
+            has_meshes: false,
             storage: Storage::new(),
         }
     }
@@ -158,6 +160,8 @@ impl State {
         scale: Transformation,
         target_size: Size<u32>,
     ) {
+        self.has_meshes = true;
+
         let projection = if let Some((state, pipeline)) =
             self.msaa.as_mut().zip(pipeline.msaa.as_ref())
         {
@@ -268,11 +272,22 @@ impl State {
     pub fn trim(&mut self) {
         self.storage.trim();
 
+        if !std::mem::take(&mut self.has_meshes)
+            && let Some(msaa) = &mut self.msaa
+        {
+            msaa.release();
+        }
+
         self.prepare_layer = 0;
     }
 }
 
 impl Pipeline {
+    #[cfg(all(test, feature = "image"))]
+    pub fn has_msaa_targets(&self) -> bool {
+        self.msaa.as_ref().is_some_and(msaa::Pipeline::has_targets)
+    }
+
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
