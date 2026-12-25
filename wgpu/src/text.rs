@@ -621,7 +621,9 @@ fn prepare(
             Some(cryoglyph::TextArea {
                 text: buffer.layout_runs(),
                 left: position.x,
-                top: position.y,
+                // `cosmic-text` cuts off the fraction. A scrolled position that is
+                // a rounding error below a whole pixel must not lose that pixel.
+                top: (position.y + 0.01).floor(),
                 scale: transformation.scale_factor()
                     * layer_transformation.scale_factor(),
                 bounds: cryoglyph::TextBounds {

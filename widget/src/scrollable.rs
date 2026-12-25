@@ -32,6 +32,7 @@ use crate::core::clipboard::DndDestinationRectangles;
 use iced_runtime::core::widget::Id;
 #[cfg(feature = "a11y")]
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use crate::core::event;
 use crate::core::keyboard;
@@ -1495,6 +1496,7 @@ where
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<State>();
+        state.scale_factor.set(defaults.scale_factor as f32);
 
         let bounds = layout.bounds();
         let content_layout = layout.children().next().unwrap();
@@ -2225,6 +2227,8 @@ struct State {
     suppress_touch_hover: bool,
     /// The height when the last frame was drawn.
     viewport_height: f32,
+    /// The pixels per logical pixel when the last frame was drawn.
+    scale_factor: Cell<f32>,
     drag_over: Option<DragOver>,
 }
 
@@ -2270,6 +2274,7 @@ impl Default for State {
             kinetic: Kinetic::default(),
             suppress_touch_hover: false,
             viewport_height: 0.0,
+            scale_factor: Cell::new(1.0),
             drag_over: None,
         }
     }
@@ -2586,29 +2591,32 @@ impl State {
     ) -> Vector {
         let overscroll =
             direction.align(self.kinetic.overscroll(bounds.size()));
+        let scale_factor = self.scale_factor.get();
+
+        // The content stops at whole pixels of the screen, so that text and what is
+        // behind it always move by the same amount.
+        let snap = |offset: f32| (offset * scale_factor).round() / scale_factor;
 
         Vector::new(
             if let Some(horizontal) = direction.horizontal() {
-                self.offset_x
-                    .translation(
+                snap(
+                    self.offset_x.translation(
                         bounds.width,
                         content_bounds.width,
                         horizontal.alignment,
-                    )
-                    .round()
-                    + overscroll.x
+                    ) + overscroll.x,
+                )
             } else {
                 0.0
             },
             if let Some(vertical) = direction.vertical() {
-                self.offset_y
-                    .translation(
+                snap(
+                    self.offset_y.translation(
                         bounds.height,
                         content_bounds.height,
                         vertical.alignment,
-                    )
-                    .round()
-                    + overscroll.y
+                    ) + overscroll.y,
+                )
             } else {
                 0.0
             },
@@ -3186,5 +3194,37 @@ mod tests {
         assert_eq!(reveal(cursor(500.0), bounds, range), 294.0);
         assert_eq!(reveal(cursor(2000.0), bounds, range), 500.0);
         assert_eq!(reveal(cursor(20.0), bounds, range), 46.0);
+    }
+
+    #[test]
+    fn content_stops_at_whole_pixels_of_the_screen() {
+        const SCALE: f32 = 1.5;
+
+        let bounds = Rectangle::with_size(Size::new(800.0, 600.0));
+        let content_bounds = Rectangle::with_size(Size::new(800.0, 5000.0));
+        let mut state = State::new();
+        state.scale_factor.set(SCALE);
+
+        let mut pixels: Vec<i32> = (0..3000)
+            .map(|i| {
+                state.offset_y = Offset::Absolute(i as f32 * 0.1);
+                let y = SCALE
+                    * state
+                        .translation(
+                            Direction::default(),
+                            bounds,
+                            content_bounds,
+                        )
+                        .y;
+
+                assert!((y - y.round()).abs() < 0.001, "{y}");
+
+                y.round() as i32
+            })
+            .collect();
+        pixels.dedup();
+
+        // No pixel is skipped
+        assert_eq!(pixels, (0..=450).collect::<Vec<_>>());
     }
 }

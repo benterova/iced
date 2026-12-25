@@ -190,7 +190,11 @@ fn draw(
     clip_mask: Option<&tiny_skia::Mask>,
     transformation: Transformation,
 ) {
-    let position = position * transformation;
+    let mut position = position * transformation;
+
+    // `cosmic-text` cuts off the fraction. A scrolled position that is a rounding
+    // error below a whole pixel must not lose that pixel.
+    position.y = (position.y + 0.01).floor();
 
     let mut swash = cosmic_text::SwashCache::new();
 
