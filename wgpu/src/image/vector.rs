@@ -1,7 +1,7 @@
 use crate::core::svg;
 use crate::core::{Color, Size};
 use crate::graphics::text;
-use crate::image::atlas::{self, Atlas};
+use crate::image::atlas::{Atlas, Picture};
 
 use resvg::tiny_skia;
 use resvg::usvg;
@@ -35,7 +35,7 @@ impl Svg {
 #[derive(Debug, Default)]
 pub struct Cache {
     svgs: FxHashMap<u64, Svg>,
-    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), atlas::Entry>,
+    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), Picture>,
     svg_hits: FxHashSet<u64>,
     rasterized_hits: FxHashSet<(u64, u32, u32, ColorFilter)>,
     should_trim: bool,
@@ -92,7 +92,7 @@ impl Cache {
         size: Size,
         scale: f32,
         atlas: &mut Atlas,
-    ) -> Option<&atlas::Entry> {
+    ) -> Option<&Picture> {
         let id = handle.id();
 
         let (width, height) = (
@@ -171,8 +171,9 @@ impl Cache {
                     });
                 }
 
-                let allocation = atlas
-                    .upload(device, encoder, belt, width, height, &rgba)?;
+                let allocation = atlas.upload_picture(
+                    device, encoder, belt, width, height, &rgba,
+                )?;
 
                 log::debug!("allocating {id} {width}x{height}");
 
@@ -201,7 +202,7 @@ impl Cache {
             let retain = rasterized_hits.contains(k);
 
             if !retain {
-                atlas.remove(entry);
+                atlas.remove_picture(entry);
             }
 
             retain

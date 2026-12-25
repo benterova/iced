@@ -1,6 +1,6 @@
 use crate::core::{self, Size};
 use crate::graphics::Shell;
-use crate::image::atlas::{self, Atlas};
+use crate::image::atlas::{self, Atlas, Picture};
 
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
 use worker::Worker;
@@ -35,7 +35,7 @@ impl Cache {
             Worker::new(device, _queue, backend, layout.clone(), _shell);
 
         Self {
-            atlas: Atlas::new(device, backend, layout),
+            atlas: Atlas::new(backend, layout),
             #[cfg(feature = "image")]
             raster: Raster {
                 cache: crate::image::raster::Cache::default(),
@@ -119,7 +119,7 @@ impl Cache {
                     },
                 );
 
-                let entry = self.atlas.upload(
+                let picture = self.atlas.upload_picture(
                     device,
                     &mut encoder,
                     &mut self.raster.belt,
@@ -132,7 +132,7 @@ impl Cache {
                 let submission = queue.submit([encoder.finish()]);
                 self.raster.belt.recall();
 
-                let Some(entry) = entry else {
+                let Some(Picture { entry, bind_group }) = picture else {
                     return Err(core::image::Error::OutOfMemory);
                 };
 
@@ -153,7 +153,7 @@ impl Cache {
                     handle,
                     Memory::Device {
                         entry,
-                        bind_group: None,
+                        bind_group,
                         allocation: Some(allocation.downgrade()),
                     },
                 );
@@ -237,7 +237,7 @@ impl Cache {
                 let image = memory.host().or_else(|| load(handle).ok())?;
                 let image = downsample(&image, target);
 
-                let entry = self.atlas.upload(
+                let entry = self.atlas.upload_picture(
                     device,
                     encoder,
                     belt,
@@ -252,10 +252,7 @@ impl Cache {
 
             let _ = self.raster.resampled_hits.insert(key);
 
-            return Some((
-                self.raster.resampled.get(&key)?,
-                self.atlas.bind_group(),
-            ));
+            return self.atlas.locate(self.raster.resampled.get(&key)?);
         }
 
         if let Memory::Device {
@@ -264,7 +261,7 @@ impl Cache {
         {
             return Some((
                 entry,
-                bind_group.as_ref().unwrap_or(self.atlas.bind_group()),
+                bind_group.as_ref().or(self.atlas.bind_group())?,
             ));
         }
 
@@ -274,7 +271,7 @@ impl Cache {
 
         // TODO: Concurrent Wasm support
         if image.len() < MAX_SYNC_SIZE || cfg!(target_arch = "wasm32") {
-            let entry = self.atlas.upload(
+            let Picture { entry, bind_group } = self.atlas.upload_picture(
                 device,
                 encoder,
                 belt,
@@ -285,12 +282,18 @@ impl Cache {
 
             *memory = Memory::Device {
                 entry,
-                bind_group: None,
+                bind_group,
                 allocation: None,
             };
 
-            if let Memory::Device { entry, .. } = memory {
-                return Some((entry, self.atlas.bind_group()));
+            if let Memory::Device {
+                entry, bind_group, ..
+            } = memory
+            {
+                return Some((
+                    entry,
+                    bind_group.as_ref().or(self.atlas.bind_group())?,
+                ));
             }
         }
 
@@ -316,18 +319,18 @@ impl Cache {
         scale: f32,
     ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
         // TODO: Concurrency
-        self.vector
-            .upload(
-                device,
-                encoder,
-                belt,
-                handle,
-                color,
-                size,
-                scale,
-                &mut self.atlas,
-            )
-            .map(|entry| (entry, self.atlas.bind_group()))
+        let picture = self.vector.upload(
+            device,
+            encoder,
+            belt,
+            handle,
+            color,
+            size,
+            scale,
+            &mut self.atlas,
+        )?;
+
+        self.atlas.locate(picture)
     }
 
     pub fn trim(&mut self) {
@@ -347,7 +350,7 @@ impl Cache {
                     let retain = hits.contains(key);
 
                     if !retain {
-                        atlas.remove(entry);
+                        atlas.remove_picture(entry);
                     }
 
                     retain
@@ -428,7 +431,7 @@ impl Drop for Cache {
 struct Raster {
     cache: crate::image::raster::Cache,
     pending: HashMap<core::image::Id, Vec<Callback>>,
-    resampled: FxHashMap<(core::image::Id, u32, u32), atlas::Entry>,
+    resampled: FxHashMap<(core::image::Id, u32, u32), Picture>,
     resampled_hits: FxHashSet<(core::image::Id, u32, u32)>,
     should_trim: bool,
     belt: wgpu::util::StagingBelt,
@@ -474,8 +477,8 @@ fn load_image<'a>(
 
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
 mod worker {
-    use crate::core::Bytes;
     use crate::core::image;
+    use crate::core::{Bytes, Size};
     use crate::graphics::Shell;
     use crate::image::atlas::{self, Atlas};
     use crate::image::raster;
@@ -658,10 +661,9 @@ mod worker {
             );
 
             let mut atlas = Atlas::with_size(
-                &self.device,
                 self.backend,
                 self.texture_layout.clone(),
-                width.max(height),
+                Size::new(width, height),
             );
 
             let Some(entry) = atlas.upload(
@@ -682,7 +684,9 @@ mod worker {
             let submission = self.queue.submit([encoder.finish()]);
             self.belt.recall();
 
-            let bind_group = atlas.bind_group().clone();
+            let Some(bind_group) = atlas.bind_group().cloned() else {
+                return;
+            };
 
             self.queue.on_submitted_work_done(move || {
                 let _ = output.send(Work::Upload {

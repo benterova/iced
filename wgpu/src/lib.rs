@@ -1039,3 +1039,140 @@ impl renderer::Headless for Renderer {
         )
     }
 }
+
+#[cfg(all(test, feature = "image"))]
+mod tests {
+    use super::*;
+    use crate::core::Renderer as _;
+    use crate::core::image::{FilterMethod, Handle, Renderer as _};
+
+    /// Returns a renderer that draws into memory, or nothing without a GPU.
+    fn headless() -> Option<Renderer> {
+        use std::task::{Context, Poll, Waker};
+
+        let mut renderer = Box::pin(<Renderer as renderer::Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            None,
+        ));
+
+        // Native backends answer at once
+        let Poll::Ready(renderer) = renderer
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("the GPU did not answer");
+        };
+
+        if renderer.is_none() {
+            eprintln!("skipped: no GPU");
+        }
+
+        renderer
+    }
+
+    fn capture(
+        renderer: &mut Renderer,
+        size: Size<u32>,
+        draw: impl FnOnce(&mut Renderer),
+    ) -> Vec<u8> {
+        let viewport = Viewport::with_physical_size(size, 1.0);
+
+        renderer.reset(Rectangle::with_size(viewport.logical_size()));
+        draw(renderer);
+        renderer.screenshot(&viewport, Color::BLACK)
+    }
+
+    /// Opaque pixels that are all different from their neighbours.
+    fn noise(size: Size<u32>, seed: u32) -> Vec<u8> {
+        (0..size.width * size.height)
+            .flat_map(|i| {
+                let hash = (i ^ seed.wrapping_mul(0x9E37_79B9))
+                    .wrapping_mul(0x85EB_CA6B);
+
+                [hash as u8, (hash >> 8) as u8, (hash >> 16) as u8, 255]
+            })
+            .collect()
+    }
+
+    fn picture(size: Size<u32>, pixels: Vec<u8>) -> core::Image {
+        core::Image::new(Handle::from_rgba(size.width, size.height, pixels))
+            .filter_method(FilterMethod::Nearest)
+    }
+
+    #[test]
+    fn pictures_larger_than_the_atlas_are_complete() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+
+        for size in [Size::new(1600, 300), Size::new(300, 1600)] {
+            let pixels = noise(size, 1);
+            let image = picture(size, pixels.clone());
+            let bounds = Rectangle::<f32>::from(Rectangle::with_size(size));
+
+            // The second frame draws the picture from the cache
+            for _ in 0..2 {
+                let output = capture(&mut renderer, size, |renderer| {
+                    renderer.draw_image(image.clone(), bounds, bounds);
+                });
+
+                assert!(output == pixels, "{size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_atlas_grows_without_losing_pictures() {
+        const COLUMNS: u32 = 40;
+        const COUNT: u32 = 1000;
+
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+
+        let icon = Size::new(36, 36);
+        let icons: Vec<_> = (0..COUNT)
+            .map(|i| {
+                let pixels = noise(icon, i);
+
+                (picture(icon, pixels.clone()), pixels)
+            })
+            .collect();
+        let size = Size::new(COLUMNS * 36, COUNT / COLUMNS * 36);
+
+        // The atlas grows while the first frame is prepared
+        for _ in 0..2 {
+            let output = capture(&mut renderer, size, |renderer| {
+                for (i, (image, _)) in icons.iter().enumerate() {
+                    let i = i as u32;
+                    let bounds = Rectangle {
+                        x: (i % COLUMNS * 36) as f32,
+                        y: (i / COLUMNS * 36) as f32,
+                        width: 36.0,
+                        height: 36.0,
+                    };
+
+                    renderer.draw_image(image.clone(), bounds, bounds);
+                }
+            });
+
+            for (i, (_, pixels)) in icons.iter().enumerate() {
+                let i = i as u32;
+
+                for row in 0..36 {
+                    let start = (((i / COLUMNS * 36 + row) * size.width
+                        + i % COLUMNS * 36)
+                        * 4) as usize;
+                    let source = (row * 36 * 4) as usize;
+
+                    assert!(
+                        output[start..start + 36 * 4]
+                            == pixels[source..source + 36 * 4],
+                        "icon {i}, row {row}"
+                    );
+                }
+            }
+        }
+    }
+}
