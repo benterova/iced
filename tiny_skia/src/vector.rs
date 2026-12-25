@@ -10,7 +10,6 @@ use std::cell::RefCell;
 use std::collections::hash_map;
 use std::fs;
 use std::panic;
-use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -74,8 +73,6 @@ struct Cache {
     tree_hits: FxHashSet<u64>,
     rasters: FxHashMap<RasterKey, tiny_skia::Pixmap>,
     raster_hits: FxHashSet<RasterKey>,
-    fontdb: Option<Arc<usvg::fontdb::Database>>,
-    fontdb_version: Option<text::Version>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,27 +86,14 @@ impl Cache {
     fn load(&mut self, handle: &Handle) -> Option<&usvg::Tree> {
         let id = handle.id();
 
-        // Reuse the font database already loaded by the `cosmic-text` font
-        // system. We clone it once and refresh only when a font is
-        // loaded (i.e. when the font system's version changes).
-        let font_system = text::font_system().read().expect("Read font system");
-        let version = font_system.version();
-
-        if self.fontdb_version != Some(version) {
-            self.fontdb = Some(Arc::new(font_system.db().clone()));
-            self.fontdb_version = Some(version);
-        }
-
-        let options = usvg::Options {
-            fontdb: self
-                .fontdb
-                .as_ref()
-                .expect("fontdb must be initialized")
-                .clone(),
-            ..usvg::Options::default()
-        };
-
         if let hash_map::Entry::Vacant(entry) = self.trees.entry(id) {
+            // Reuse the font database already loaded by the `cosmic-text` font
+            // system.
+            let options = usvg::Options {
+                fontdb: text::font_database(),
+                ..usvg::Options::default()
+            };
+
             let svg = match handle.data() {
                 Data::Path(path) => {
                     fs::read_to_string(path).ok().and_then(|contents| {

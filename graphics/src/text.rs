@@ -16,7 +16,7 @@ use crate::core::{Color, Pixels, Point, Rectangle, Size, Transformation};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 /// A text primitive.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +146,31 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
             version: Version::default(),
         })
     })
+}
+
+/// Returns the fonts of the global [`FontSystem`], to draw text in vector images.
+///
+/// All renderers of the program share the same copy. It is only made again after
+/// another font was loaded.
+pub fn font_database() -> Arc<cosmic_text::fontdb::Database> {
+    static DATABASE: Mutex<
+        Option<(Version, Arc<cosmic_text::fontdb::Database>)>,
+    > = Mutex::new(None);
+
+    let font_system = font_system().read().expect("Read font system");
+    let mut database = DATABASE.lock().expect("Lock font database");
+
+    match database.as_ref() {
+        Some((version, database)) if *version == font_system.version() => {
+            Arc::clone(database)
+        }
+        _ => {
+            let new = Arc::new(font_system.db().clone());
+            *database = Some((font_system.version(), Arc::clone(&new)));
+
+            new
+        }
+    }
 }
 
 /// A set of system fonts.
@@ -424,4 +449,32 @@ pub fn to_color(color: Color) -> cosmic_text::Color {
 pub trait Renderer {
     /// Draws the given [`Raw`] text.
     fn fill_raw(&mut self, raw: Raw);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_font_database_is_shared_until_a_font_is_loaded() {
+        static ICONS: &[u8] = include_bytes!("../fonts/Iced-Icons.ttf");
+
+        let first = font_database();
+        assert!(Arc::ptr_eq(&first, &font_database()));
+
+        let load = || {
+            font_system()
+                .write()
+                .expect("Write font system")
+                .load_font(Cow::Borrowed(ICONS));
+        };
+        load();
+
+        let second = font_database();
+        assert!(second.len() > first.len());
+
+        // The same static font is not loaded twice
+        load();
+        assert!(Arc::ptr_eq(&second, &font_database()));
+    }
 }
