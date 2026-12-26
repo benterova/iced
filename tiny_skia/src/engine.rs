@@ -308,7 +308,10 @@ impl Engine {
             } else {
                 // Draw corners that have too small border radii as having no border radius,
                 // but mask them with the rounded rectangle with the correct border radius.
-                if path_bounds.width < 1.0 || path_bounds.height < 1.0 {
+                // There is no room for them if the border is wider than what it surrounds.
+                let smallest = path_bounds.width.min(path_bounds.height);
+
+                if smallest < 1.0 || smallest < border_width {
                     return;
                 }
 

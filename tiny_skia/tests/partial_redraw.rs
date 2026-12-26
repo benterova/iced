@@ -568,3 +568,36 @@ fn a_picture_without_a_size_is_skipped() {
         assert!(pixels.data().iter().all(|value| *value == 255), "{size:?}");
     }
 }
+
+#[test]
+fn a_border_wider_than_its_inside_is_no_problem() {
+    let viewport = viewport(1.5);
+    let bounds = Rectangle::with_size(viewport.logical_size());
+    let mut renderer = Renderer::new(FONT, Pixels(16.0));
+
+    core::Renderer::reset(&mut renderer, bounds);
+    fill(
+        &mut renderer,
+        Quad {
+            bounds: rectangle(20.0, 20.0, 60.0, 10.0),
+            border: Border {
+                color: Color::BLACK,
+                width: 4.0,
+                radius: 1.5.into(),
+            },
+            ..Quad::default()
+        },
+        Color::WHITE,
+    );
+
+    let mut pixels = garbage();
+    let mut clip_mask = tiny_skia::Mask::new(WIDTH, HEIGHT).unwrap();
+
+    renderer.draw(
+        &mut pixels.as_mut(),
+        &mut clip_mask,
+        &viewport,
+        &[bounds],
+        BACKGROUND,
+    );
+}
