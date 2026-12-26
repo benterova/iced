@@ -1,10 +1,14 @@
 use crate::core::image as raster;
 use crate::core::{Rectangle, Size};
 use crate::graphics;
+use crate::usage;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::hash_map;
+
+/// The memory for decoded and resampled pictures. What a frame uses may take more.
+const BUDGET: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -32,10 +36,7 @@ impl Pipeline {
     }
 
     pub fn dimensions(&self, handle: &raster::Handle) -> Option<Size<u32>> {
-        let mut cache = self.cache.borrow_mut();
-        let image = cache.allocate(handle).ok()?;
-
-        Some(Size::new(image.width(), image.height()))
+        self.cache.borrow_mut().measure(handle)
     }
 
     pub fn draw(
@@ -51,16 +52,11 @@ impl Pipeline {
     ) {
         let mut cache = self.cache.borrow_mut();
 
-        let target = {
-            let Ok(image) = cache.allocate(handle) else {
-                return;
-            };
-
-            graphics::image::downsample_target(
-                Size::new(image.width(), image.height()),
-                bounds.size(),
-            )
+        let Some(size) = cache.measure(handle) else {
+            return;
         };
+
+        let target = graphics::image::downsample_target(size, bounds.size());
 
         let Ok(mut image) = (match target {
             Some(target) => cache.allocate_resampled(handle, target),
@@ -122,24 +118,56 @@ impl Pipeline {
 
 #[derive(Debug, Default)]
 struct Cache {
-    entries: FxHashMap<raster::Id, Option<Entry>>,
-    hits: FxHashSet<raster::Id>,
-    resampled: FxHashMap<(raster::Id, u32, u32), Entry>,
-    resampled_hits: FxHashSet<(raster::Id, u32, u32)>,
+    entries: FxHashMap<raster::Id, Entry>,
+    /// Pictures that could not be decoded, with the frame that wanted them last.
+    failed: FxHashMap<raster::Id, u64>,
+    resampled: FxHashMap<ResampledKey, Entry>,
+    /// The sizes of pictures, which are needed for longer than their pixels when
+    /// only a resampled copy is drawn.
+    sizes: FxHashMap<raster::Id, Measured>,
+    /// The number of frames drawn so far.
+    frame: u64,
+}
+
+type ResampledKey = (raster::Id, u32, u32);
+
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    size: Size<u32>,
+    last_used: u64,
 }
 
 impl Cache {
+    /// Returns the size of a picture, and decodes it only if that is not known.
+    pub fn measure(&mut self, handle: &raster::Handle) -> Option<Size<u32>> {
+        if let Some(measured) = self.sizes.get_mut(&handle.id()) {
+            measured.last_used = self.frame;
+
+            return Some(measured.size);
+        }
+
+        let image = self.allocate(handle).ok()?;
+
+        Some(Size::new(image.width(), image.height()))
+    }
+
     pub fn allocate(
         &mut self,
         handle: &raster::Handle,
     ) -> Result<tiny_skia::PixmapRef<'_>, raster::Error> {
         let id = handle.id();
 
+        if let Some(last_used) = self.failed.get_mut(&id) {
+            *last_used = self.frame;
+
+            return Err(raster::Error::Empty);
+        }
+
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(id) {
             let image = match graphics::image::load(handle) {
                 Ok(image) => image,
                 Err(error) => {
-                    let _ = entry.insert(None);
+                    let _ = self.failed.insert(id, self.frame);
 
                     return Err(error);
                 }
@@ -160,30 +188,29 @@ impl Cache {
                 );
             }
 
-            let _ = entry.insert(Some(Entry {
+            let _ = entry.insert(Entry {
                 width: image.width(),
                 height: image.height(),
                 pixels: buffer,
-            }));
+                last_used: self.frame,
+            });
         }
 
-        let _ = self.hits.insert(id);
-        let Some(ret) = self.entries.get(&id).unwrap().as_ref().map(|entry| {
-            tiny_skia::PixmapRef::from_bytes(
-                bytemuck::cast_slice(&entry.pixels),
-                entry.width,
-                entry.height,
-            )
-            .expect("Build pixmap from image bytes")
-        }) else {
-            return Err(raster::Error::Empty);
-        };
+        let entry = self.entries.get_mut(&id).ok_or(raster::Error::Empty)?;
+        entry.last_used = self.frame;
 
-        Ok(ret)
+        let _ = self.sizes.insert(
+            id,
+            Measured {
+                size: Size::new(entry.width, entry.height),
+                last_used: self.frame,
+            },
+        );
+
+        Ok(entry.as_ref())
     }
 
-    /// Like [`Self::allocate`], resampled to `target`. Call after
-    /// [`Self::allocate`] has decoded the image.
+    /// Like [`Self::allocate`], resampled to `target`.
     pub fn allocate_resampled(
         &mut self,
         handle: &raster::Handle,
@@ -192,16 +219,12 @@ impl Cache {
         let key = (handle.id(), target.width, target.height);
 
         if !self.resampled.contains_key(&key) {
-            let native = self
-                .entries
-                .get(&handle.id())
-                .and_then(Option::as_ref)
-                .ok_or(raster::Error::Empty)?;
+            let native = self.allocate(handle)?;
 
             // Stored pixels are already premultiplied, so resample them as is.
             let pixels = graphics::image::downsample_premultiplied(
-                bytemuck::cast_slice(&native.pixels),
-                Size::new(native.width, native.height),
+                native.data(),
+                Size::new(native.width(), native.height()),
                 target,
             );
 
@@ -214,27 +237,54 @@ impl Cache {
                         .chunks_exact(4)
                         .map(|p| u32::from_ne_bytes([p[0], p[1], p[2], p[3]]))
                         .collect(),
+                    last_used: self.frame,
                 },
             );
         }
 
-        let _ = self.resampled_hits.insert(key);
-        let entry = &self.resampled[&key];
+        let entry = self.resampled.get_mut(&key).ok_or(raster::Error::Empty)?;
+        entry.last_used = self.frame;
 
-        Ok(tiny_skia::PixmapRef::from_bytes(
-            bytemuck::cast_slice(&entry.pixels),
-            entry.width,
-            entry.height,
-        )
-        .expect("Build pixmap from image bytes"))
+        Ok(entry.as_ref())
     }
 
+    /// Ends a frame and drops what was not used for long or does not fit anymore.
     fn trim(&mut self) {
-        self.entries.retain(|key, _| self.hits.contains(key));
-        self.resampled
-            .retain(|key, _| self.resampled_hits.contains(key));
-        self.hits.clear();
-        self.resampled_hits.clear();
+        #[derive(Clone, Copy)]
+        enum Key {
+            Original(raster::Id),
+            Resampled(ResampledKey),
+        }
+
+        let originals = self
+            .entries
+            .iter()
+            .map(|(&id, entry)| entry.usage(Key::Original(id)));
+        let resampled = self
+            .resampled
+            .iter()
+            .map(|(&key, entry)| entry.usage(Key::Resampled(key)));
+
+        for key in
+            usage::expired(originals.chain(resampled), self.frame, BUDGET)
+        {
+            match key {
+                Key::Original(id) => {
+                    let _ = self.entries.remove(&id);
+                }
+                Key::Resampled(key) => {
+                    let _ = self.resampled.remove(&key);
+                }
+            }
+        }
+
+        // A file that could not be read may be there next time
+        self.failed.retain(|_, last_used| *last_used == self.frame);
+        self.sizes.retain(|_, measured| {
+            self.frame - measured.last_used <= usage::MAX_AGE
+        });
+
+        self.frame += 1;
     }
 }
 
@@ -243,6 +293,27 @@ struct Entry {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+    /// The frame that used it last.
+    last_used: u64,
+}
+
+impl Entry {
+    fn as_ref(&self) -> tiny_skia::PixmapRef<'_> {
+        tiny_skia::PixmapRef::from_bytes(
+            bytemuck::cast_slice(&self.pixels),
+            self.width,
+            self.height,
+        )
+        .expect("Build pixmap from image bytes")
+    }
+
+    fn usage<K>(&self, key: K) -> usage::Item<K> {
+        usage::Item {
+            key,
+            last_used: self.last_used,
+            size: self.pixels.len() * 4,
+        }
+    }
 }
 
 // https://users.rust-lang.org/t/how-to-trim-image-to-circle-image-without-jaggy/70374/2
@@ -370,5 +441,89 @@ fn border_radius(
         for j in range.clone() {
             clear_pixel(img, coordinates(r0 - i, r0 - j));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(width: u32, height: u32) -> raster::Handle {
+        raster::Handle::from_rgba(
+            width,
+            height,
+            vec![200; width as usize * height as usize * 4],
+        )
+    }
+
+    #[test]
+    fn a_picture_outside_of_the_damage_stays() {
+        let mut cache = Cache::default();
+        let handle = picture(64, 64);
+
+        assert!(cache.allocate(&handle).is_ok());
+
+        for _ in 0..usage::MAX_AGE {
+            cache.trim();
+        }
+        assert_eq!(cache.entries.len(), 1);
+
+        cache.trim();
+        cache.trim();
+        assert!(cache.entries.is_empty());
+        assert!(cache.sizes.is_empty());
+    }
+
+    #[test]
+    fn the_original_of_a_small_copy_goes_first() {
+        let mut cache = Cache::default();
+        // Larger than the budget
+        let size = Size::new(1200, 1000);
+        let target = Size::new(100, 100);
+        let handle = picture(size.width, size.height);
+
+        for _ in 0..2 {
+            assert_eq!(cache.measure(&handle), Some(size));
+            assert!(cache.allocate_resampled(&handle, target).is_ok());
+            cache.trim();
+        }
+
+        // It is not decoded again to draw the copy
+        assert_eq!(cache.measure(&handle), Some(size));
+        assert!(cache.allocate_resampled(&handle, target).is_ok());
+        assert_eq!((cache.entries.len(), cache.resampled.len()), (0, 1));
+
+        // But for a copy of another size
+        assert!(cache.allocate_resampled(&handle, Size::new(80, 80)).is_ok());
+        assert_eq!((cache.entries.len(), cache.resampled.len()), (1, 2));
+    }
+
+    #[test]
+    fn a_missing_file_is_looked_for_again() {
+        let mut cache = Cache::default();
+        let handle = raster::Handle::from_path("/does/not/exist.png");
+
+        // But not while it is drawn in every frame
+        for _ in 0..3 {
+            assert_eq!(cache.measure(&handle), None);
+            cache.trim();
+            assert_eq!(cache.failed.len(), 1);
+        }
+
+        cache.trim();
+        assert!(cache.failed.is_empty());
+    }
+
+    #[test]
+    fn pictures_made_for_one_frame_stay_within_the_budget() {
+        let mut cache = Cache::default();
+
+        for _ in 0..20 {
+            // A quarter of the budget, with a new id each time
+            assert!(cache.allocate(&picture(512, 512)).is_ok());
+            cache.trim();
+        }
+
+        assert_eq!(cache.entries.len(), 4);
     }
 }

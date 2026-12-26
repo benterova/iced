@@ -15,6 +15,9 @@ mod raster;
 #[cfg(feature = "svg")]
 mod vector;
 
+#[cfg(any(feature = "image", feature = "svg"))]
+mod usage;
+
 #[cfg(feature = "geometry")]
 pub mod geometry;
 

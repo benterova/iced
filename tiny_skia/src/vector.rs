@@ -1,15 +1,22 @@
 use crate::core::svg::{Data, Handle};
 use crate::core::{Color, Rectangle, Size};
 use crate::graphics::text;
+use crate::usage;
 
 use resvg::usvg;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tiny_skia::Transform;
 
 use std::cell::RefCell;
 use std::collections::hash_map;
 use std::fs;
 use std::panic;
+
+/// The memory for drawn icons. What a frame uses may take more.
+const RASTER_BUDGET: usize = 2 * 1024 * 1024;
+
+/// The number of parsed files that are kept.
+const MAX_TREES: usize = 256;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -69,10 +76,16 @@ impl Pipeline {
 
 #[derive(Default)]
 struct Cache {
-    trees: FxHashMap<u64, Option<resvg::usvg::Tree>>,
-    tree_hits: FxHashSet<u64>,
-    rasters: FxHashMap<RasterKey, tiny_skia::Pixmap>,
-    raster_hits: FxHashSet<RasterKey>,
+    trees: FxHashMap<u64, Used<Option<usvg::Tree>>>,
+    rasters: FxHashMap<RasterKey, Used<tiny_skia::Pixmap>>,
+    /// The number of frames drawn so far.
+    frame: u64,
+}
+
+struct Used<T> {
+    value: T,
+    /// The frame that used it last.
+    last_used: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,11 +118,15 @@ impl Cache {
                 }
             };
 
-            let _ = entry.insert(svg);
+            let _ = entry.insert(Used {
+                value: svg,
+                last_used: self.frame,
+            });
         }
 
-        let _ = self.tree_hits.insert(id);
-        self.trees.get(&id).unwrap().as_ref()
+        let tree = self.trees.get_mut(&id)?;
+        tree.last_used = self.frame;
+        tree.value.as_ref()
     }
 
     fn viewport_dimensions(&mut self, handle: &Handle) -> Option<Size<u32>> {
@@ -202,28 +219,122 @@ impl Cache {
                 }
             }
 
-            let _ = self.rasters.insert(key, image);
+            let _ = self.rasters.insert(
+                key,
+                Used {
+                    value: image,
+                    last_used: self.frame,
+                },
+            );
         }
 
-        let _ = self.raster_hits.insert(key);
-        self.rasters.get(&key).map(tiny_skia::Pixmap::as_ref)
+        let raster = self.rasters.get_mut(&key)?;
+        raster.last_used = self.frame;
+        Some(raster.value.as_ref())
     }
 
+    /// Ends a frame and drops what was not used for long or does not fit anymore.
     fn trim(&mut self) {
-        self.trees.retain(|key, _| self.tree_hits.contains(key));
-        self.rasters.retain(|key, _| self.raster_hits.contains(key));
+        // A file that could not be read may be there next time
+        self.trees.retain(|_, tree| {
+            tree.value.is_some() || tree.last_used == self.frame
+        });
 
-        self.tree_hits.clear();
-        self.raster_hits.clear();
+        let trees = self.trees.iter().map(|(&key, tree)| usage::Item {
+            key,
+            last_used: tree.last_used,
+            size: 1,
+        });
+
+        for key in usage::expired(trees, self.frame, MAX_TREES) {
+            let _ = self.trees.remove(&key);
+        }
+
+        let rasters = self.rasters.iter().map(|(&key, raster)| usage::Item {
+            key,
+            last_used: raster.last_used,
+            size: raster.value.data().len(),
+        });
+
+        for key in usage::expired(rasters, self.frame, RASTER_BUDGET) {
+            let _ = self.rasters.remove(&key);
+        }
+
+        self.frame += 1;
     }
 }
 
 impl std::fmt::Debug for Cache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cache")
-            .field("tree_hits", &self.tree_hits)
-            .field("rasters", &self.rasters)
-            .field("raster_hits", &self.raster_hits)
+            .field("trees", &self.trees.len())
+            .field("rasters", &self.rasters.len())
+            .field("frame", &self.frame)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn icon(i: usize) -> Handle {
+        Handle::from_memory(
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+                    <rect width="{i}" height="9"/>
+                </svg>"#
+            )
+            .into_bytes(),
+        )
+    }
+
+    #[test]
+    fn an_icon_outside_of_the_damage_stays() {
+        let mut cache = Cache::default();
+        let size = Size::new(24, 24);
+
+        assert!(cache.draw(&icon(1), None, size).is_some());
+
+        for _ in 0..usage::MAX_AGE {
+            cache.trim();
+        }
+        assert_eq!((cache.rasters.len(), cache.trees.len()), (1, 1));
+
+        cache.trim();
+        cache.trim();
+        assert_eq!((cache.rasters.len(), cache.trees.len()), (0, 0));
+    }
+
+    #[test]
+    fn icons_stay_within_their_budget() {
+        let mut cache = Cache::default();
+        // A quarter of the budget each
+        let size = Size::new(512, 256);
+
+        for i in 1..=6 {
+            let _ = cache.draw(&icon(i), None, size);
+        }
+
+        // Not while they are used
+        cache.trim();
+        assert_eq!(cache.rasters.len(), 6);
+
+        let _ = cache.draw(&icon(1), None, size);
+        cache.trim();
+        assert_eq!(cache.rasters.len(), 4);
+        assert!(cache.rasters.keys().any(|key| key.id == icon(1).id()));
+    }
+
+    #[test]
+    fn a_missing_file_is_looked_for_again() {
+        let mut cache = Cache::default();
+        let handle = Handle::from_path("/does/not/exist.svg");
+
+        assert!(cache.viewport_dimensions(&handle).is_none());
+        cache.trim();
+        assert_eq!(cache.trees.len(), 1);
+        cache.trim();
+        assert_eq!(cache.trees.len(), 0);
     }
 }
