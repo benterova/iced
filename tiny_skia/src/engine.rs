@@ -633,6 +633,14 @@ impl Engine {
             Image::Raster { image, bounds, .. } => {
                 let physical_bounds = *bounds * _transformation;
 
+                // The area above has a margin, also when there is no picture in it.
+                // A picture without a size would end in a panic.
+                if !(physical_bounds.width >= TOLERANCE
+                    && physical_bounds.height >= TOLERANCE)
+                {
+                    return;
+                }
+
                 let Some(clip_mask) = _clip_mask.cut(_area, _clip_bounds)
                 else {
                     return;

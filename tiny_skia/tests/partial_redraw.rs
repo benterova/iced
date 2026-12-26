@@ -529,3 +529,42 @@ fn a_part_that_is_drawn_again_is_the_same_as_in_a_whole_frame() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn a_picture_without_a_size_is_skipped() {
+    let assets = Assets::new();
+    let viewport = viewport(1.5);
+    let bounds = Rectangle::with_size(viewport.logical_size());
+
+    for size in [Size::ZERO, Size::new(0.0, 40.0), Size::new(40.0, 1.0e-7)] {
+        let area = Rectangle::new(Point::new(100.0, 80.0), size);
+        let mut renderer = Renderer::new(FONT, Pixels(16.0));
+
+        core::Renderer::reset(&mut renderer, bounds);
+        core::image::Renderer::draw_image(
+            &mut renderer,
+            core::Image::new(assets.image.clone()),
+            area,
+            area,
+        );
+        core::svg::Renderer::draw_svg(
+            &mut renderer,
+            core::Svg::new(assets.icon.clone()),
+            area,
+            area,
+        );
+
+        let mut pixels = garbage();
+        let mut clip_mask = tiny_skia::Mask::new(WIDTH, HEIGHT).unwrap();
+
+        renderer.draw(
+            &mut pixels.as_mut(),
+            &mut clip_mask,
+            &viewport,
+            &[bounds],
+            Color::WHITE,
+        );
+
+        assert!(pixels.data().iter().all(|value| *value == 255), "{size:?}");
+    }
+}
