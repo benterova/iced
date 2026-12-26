@@ -26,6 +26,33 @@ impl<'a> ClipMask<'a> {
         self.mask
     }
 
+    /// Prepares to draw something that touches the given area.
+    ///
+    /// Returns `None` if nothing of it can be seen, and otherwise the mask, if there
+    /// is something to cut off.
+    pub fn cut(
+        &mut self,
+        area: Rectangle,
+        clip_bounds: Rectangle,
+    ) -> Option<Option<&tiny_skia::Mask>> {
+        let clip = self.pixels(clip_bounds);
+        let touched = touched_pixels(
+            area,
+            Size::new(self.mask.width(), self.mask.height()),
+        );
+
+        if !intersects(&touched, &clip) {
+            return None;
+        }
+
+        Some(if contains(&clip, &touched) {
+            None
+        } else {
+            self.replace(clip);
+            Some(self.mask)
+        })
+    }
+
     /// Returns the pixels of the surface that belong to the given area: those with
     /// their center inside.
     pub fn pixels(&self, bounds: Rectangle) -> Rectangle<u32> {
@@ -92,9 +119,47 @@ fn pixels(bounds: Rectangle, surface: Size<u32>) -> Rectangle<u32> {
     }
 }
 
+/// Returns all pixels that the given area touches, also if only a little.
+fn touched_pixels(area: Rectangle, surface: Size<u32>) -> Rectangle<u32> {
+    if area.width <= 0.0 || area.height <= 0.0 {
+        return Rectangle::default();
+    }
+
+    let x = (area.x.floor() as u32).min(surface.width);
+    let y = (area.y.floor() as u32).min(surface.height);
+    let right = ((area.x + area.width).ceil() as u32).min(surface.width);
+    let bottom = ((area.y + area.height).ceil() as u32).min(surface.height);
+
+    if right <= x || bottom <= y {
+        return Rectangle::default();
+    }
+
+    Rectangle {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    }
+}
+
+fn intersects(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
+    a.x < b.x + b.width
+        && b.x < a.x + a.width
+        && a.y < b.y + b.height
+        && b.y < a.y + a.height
+}
+
+fn contains(outer: &Rectangle<u32>, inner: &Rectangle<u32>) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::Point;
 
     /// Simple pseudo-random numbers from 0 to 1, the same in every run.
     fn numbers() -> impl FnMut() -> f32 {
@@ -169,5 +234,34 @@ mod tests {
         }
 
         assert!(mask.data().iter().all(|value| *value == 0));
+    }
+    #[test]
+    fn only_what_reaches_over_the_edge_is_cut_off() {
+        let mut mask = tiny_skia::Mask::new(100, 100).unwrap();
+        let mut clip_mask = ClipMask::new(&mut mask);
+        // The pixels 10 to 49
+        let clip_bounds =
+            Rectangle::new(Point::new(10.2, 10.2), Size::new(40.0, 40.0));
+
+        let mut is_cut = |x: f32, right: f32| {
+            clip_mask
+                .cut(
+                    Rectangle::new(
+                        Point::new(x, 20.0),
+                        Size::new(right - x, 5.0),
+                    ),
+                    clip_bounds,
+                )
+                .map(|mask| mask.is_some())
+        };
+
+        assert_eq!(is_cut(10.0, 50.0), Some(false));
+        assert_eq!(is_cut(9.9, 50.0), Some(true));
+        assert_eq!(is_cut(10.0, 50.1), Some(true));
+        // It touches the first pixel, although it ends before the clip bounds
+        assert_eq!(is_cut(5.0, 10.1), Some(true));
+        assert_eq!(is_cut(5.0, 10.0), None);
+        assert_eq!(is_cut(50.0, 60.0), None);
+        assert_eq!(is_cut(20.0, 20.0), None);
     }
 }

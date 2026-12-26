@@ -87,41 +87,58 @@ impl Renderer {
         for &damage_bounds in damage {
             let damage_bounds = damage_bounds * scale_factor;
 
-            let path = tiny_skia::PathBuilder::from_rect(
-                tiny_skia::Rect::from_xywh(
-                    damage_bounds.x,
-                    damage_bounds.y,
-                    damage_bounds.width,
-                    damage_bounds.height,
-                )
-                .expect("Create damage rectangle"),
-            );
+            let start =
+                covered_until(self.layers.as_slice(), scale_factor, |bounds| {
+                    clip_mask.pixels(
+                        damage_bounds.intersection(&bounds).unwrap_or_default(),
+                    )
+                });
 
-            pixels.fill_path(
-                &path,
-                &tiny_skia::Paint {
-                    shader: tiny_skia::Shader::SolidColor(engine::into_color(
-                        background_color,
-                    )),
-                    anti_alias: false,
-                    blend_mode: tiny_skia::BlendMode::Source,
-                    ..Default::default()
-                },
-                tiny_skia::FillRule::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
+            if start.is_none() {
+                let path = tiny_skia::PathBuilder::from_rect(
+                    tiny_skia::Rect::from_xywh(
+                        damage_bounds.x,
+                        damage_bounds.y,
+                        damage_bounds.width,
+                        damage_bounds.height,
+                    )
+                    .expect("Create damage rectangle"),
+                );
 
-            for layer in self.layers.iter() {
+                pixels.fill_path(
+                    &path,
+                    &tiny_skia::Paint {
+                        shader: tiny_skia::Shader::SolidColor(
+                            engine::into_color(background_color),
+                        ),
+                        anti_alias: false,
+                        blend_mode: tiny_skia::BlendMode::Source,
+                        ..Default::default()
+                    },
+                    tiny_skia::FillRule::default(),
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+
+            let (first_layer, first_quad) = start.unwrap_or_default();
+
+            for (i, layer) in self.layers.iter().enumerate().skip(first_layer) {
                 let Some(layer_bounds) =
                     damage_bounds.intersection(&(layer.bounds * scale_factor))
                 else {
                     continue;
                 };
 
-                if !layer.quads.is_empty() {
+                let quads = if i == first_layer {
+                    &layer.quads[first_quad..]
+                } else {
+                    &layer.quads
+                };
+
+                if !quads.is_empty() {
                     let render_span = debug::render(debug::Primitive::Quad);
-                    for (quad, background) in &layer.quads {
+                    for (quad, background) in quads {
                         self.engine.draw_quad(
                             quad,
                             background,
@@ -199,6 +216,36 @@ impl Renderer {
 
         self.engine.trim();
     }
+}
+
+/// Returns the last layer and quad that hides everything below in the damaged area,
+/// if there is one. Drawing can start there.
+///
+/// `visible` returns the damaged pixels inside of some bounds.
+fn covered_until(
+    layers: &[Layer],
+    scale_factor: f32,
+    visible: impl Fn(Rectangle) -> Rectangle<u32>,
+) -> Option<(usize, usize)> {
+    let damage = visible(Rectangle::INFINITE);
+    let transformation = Transformation::scale(scale_factor);
+
+    layers
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, layer)| {
+            !layer.quads.is_empty()
+                && visible(layer.bounds * scale_factor) == damage
+        })
+        .find_map(|(i, layer)| {
+            let quad = layer.quads.iter().rposition(|(quad, background)| {
+                matches!(background, Background::Color(color) if color.a >= 1.0)
+                    && engine::covers(quad, transformation, damage)
+            })?;
+
+            Some((i, quad))
+        })
 }
 
 impl core::Renderer for Renderer {

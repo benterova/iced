@@ -4,7 +4,7 @@ use tiny_skia::Transform;
 
 use crate::core::renderer::Quad;
 use crate::core::{
-    Background, Color, Gradient, Rectangle, Size, Transformation, Vector,
+    Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector,
 };
 use crate::graphics::{Image, Text};
 use crate::text;
@@ -41,38 +41,82 @@ impl Engine {
     ) {
         let physical_bounds = quad.bounds * transformation;
 
-        if !clip_bounds.intersects(&physical_bounds) {
+        if physical_bounds.width <= 0.0 || physical_bounds.height <= 0.0 {
             return;
         }
 
-        let clip_mask = (!physical_bounds.is_within_strict(&clip_bounds))
-            .then(|| clip_mask.set(clip_bounds));
+        let fill = Fill::new(quad);
+        let Fill {
+            bounds: path_bounds,
+            radius: fill_border_radius,
+            border_width,
+        } = fill;
+        let visible = clip_mask.pixels(clip_bounds);
 
-        let transform = into_transform(transformation);
-
-        // Make sure the border radius is not larger than the bounds
-        let border_width = quad
-            .border
-            .width
-            .min(quad.bounds.width / 2.0)
-            .min(quad.bounds.height / 2.0);
-
-        let mut fill_border_radius = <[f32; 4]>::from(quad.border.radius);
-        // Offset the fill by the border width
-        let path_bounds = Rectangle {
-            x: quad.bounds.x + border_width,
-            y: quad.bounds.y + border_width,
-            width: quad.bounds.width - 2.0 * border_width,
-            height: quad.bounds.height - 2.0 * border_width,
-        };
-        // fill border radius is the border radius minus the border width
-        for radius in &mut fill_border_radius {
-            *radius = (*radius - border_width / 2.0)
-                .min(path_bounds.width / 2.0)
-                .min(path_bounds.height / 2.0);
+        // A background that is larger than the damage often has none of its edges
+        // in there, so there is no path to follow
+        if let Background::Color(color) = background
+            && covers(quad, transformation, visible)
+        {
+            fill_pixels(pixels, visible, *color);
+            return;
         }
 
-        let path = rounded_rectangle(path_bounds, fill_border_radius);
+        // A thin border is drawn as a line, which may touch the pixels next to it
+        let margin = if border_width > 0.0 {
+            transformation.scale_factor().max(1.0)
+        } else {
+            0.0
+        };
+
+        let Some(clip_mask) =
+            clip_mask.cut(physical_bounds.expand(margin), clip_bounds)
+        else {
+            return;
+        };
+
+        let transform = into_transform(transformation);
+        let mut path = rounded_rectangle(path_bounds, fill_border_radius);
+        let mut path_transform = transform;
+
+        // Drawing through the mask is slow. Only the edges need it, so fill the
+        // middle at once and leave a hole for it in the path.
+        if clip_mask.is_some()
+            && let Background::Color(color) = background
+            && let Some(middle) = fill.middle(transformation)
+            && let Some((outline, hole)) = path
+                .clone()
+                .transform(transform)
+                .zip(tiny_skia::Rect::from_xywh(
+                    middle.x,
+                    middle.y,
+                    middle.width,
+                    middle.height,
+                ))
+        {
+            if let Some(middle) = middle.intersection(&Rectangle::from(visible))
+            {
+                fill_pixels(
+                    pixels,
+                    Rectangle {
+                        x: middle.x as u32,
+                        y: middle.y as u32,
+                        width: middle.width as u32,
+                        height: middle.height as u32,
+                    },
+                    *color,
+                );
+            }
+
+            let mut builder = tiny_skia::PathBuilder::new();
+            builder.push_path(&outline);
+            builder.push_rect(hole);
+
+            if let Some(outline) = builder.finish() {
+                path = outline;
+                path_transform = tiny_skia::Transform::identity();
+            }
+        }
 
         let shadow = quad.shadow;
         // TODO: Disabled due to graphical glitches
@@ -209,7 +253,7 @@ impl Engine {
                 ..tiny_skia::Paint::default()
             },
             tiny_skia::FillRule::EvenOdd,
-            transform,
+            path_transform,
             clip_mask,
         );
 
@@ -667,6 +711,146 @@ impl Engine {
         #[cfg(feature = "svg")]
         self.vector_pipeline.trim_cache();
     }
+}
+
+/// How far a filled area may end inside of a pixel that still counts as full.
+///
+/// `tiny-skia` rounds an edge to a quarter of a pixel, so this is never seen.
+const TOLERANCE: f32 = 1.0 / 16.0;
+
+/// The part of a [`Quad`] inside of its border.
+struct Fill {
+    bounds: Rectangle,
+    radius: [f32; 4],
+    border_width: f32,
+}
+
+impl Fill {
+    fn new(quad: &Quad) -> Self {
+        // Make sure the border radius is not larger than the bounds
+        let border_width = quad
+            .border
+            .width
+            .min(quad.bounds.width / 2.0)
+            .min(quad.bounds.height / 2.0);
+
+        let mut radius = <[f32; 4]>::from(quad.border.radius);
+        // Offset the fill by the border width
+        let bounds = Rectangle {
+            x: quad.bounds.x + border_width,
+            y: quad.bounds.y + border_width,
+            width: quad.bounds.width - 2.0 * border_width,
+            height: quad.bounds.height - 2.0 * border_width,
+        };
+        // fill border radius is the border radius minus the border width
+        for radius in &mut radius {
+            *radius = (*radius - border_width / 2.0)
+                .min(bounds.width / 2.0)
+                .min(bounds.height / 2.0);
+        }
+
+        Self {
+            bounds,
+            radius,
+            border_width,
+        }
+    }
+
+    /// Returns the pixels that are filled completely in the rows between the
+    /// corners.
+    fn middle(&self, transformation: Transformation) -> Option<Rectangle> {
+        let bounds = self.bounds * transformation;
+        let [top_left, top_right, bottom_right, bottom_left] = self
+            .radius
+            .map(|radius| radius.max(0.0) * transformation.scale_factor());
+
+        let x = (bounds.x - TOLERANCE).ceil();
+        let y = (bounds.y - TOLERANCE + top_left.max(top_right)).ceil();
+        let right = (bounds.x + bounds.width + TOLERANCE).floor();
+        let bottom = (bounds.y + bounds.height + TOLERANCE
+            - bottom_left.max(bottom_right))
+        .floor();
+
+        (right > x && bottom > y).then(|| {
+            Rectangle::new(Point::new(x, y), Size::new(right - x, bottom - y))
+        })
+    }
+}
+
+/// Returns whether the background of a quad fills all of the given pixels, and its
+/// border touches none of them.
+pub fn covers(
+    quad: &Quad,
+    transformation: Transformation,
+    pixels: Rectangle<u32>,
+) -> bool {
+    let fill = Fill::new(quad);
+    let bounds = fill.bounds * transformation;
+
+    // The line of a thin border may touch one more pixel
+    let inset = if fill.border_width > 0.0 {
+        // A border that is wider than its corners is drawn in another way
+        if <[f32; 4]>::from(quad.border.radius)
+            .into_iter()
+            .any(|radius| radius != 0.0 && radius <= fill.border_width / 2.0)
+        {
+            return false;
+        }
+
+        1.0
+    } else {
+        -TOLERANCE
+    };
+
+    let left = pixels.x as f32 - bounds.x;
+    let top = pixels.y as f32 - bounds.y;
+    let right =
+        bounds.x + bounds.width - (pixels.x as f32 + pixels.width as f32);
+    let bottom =
+        bounds.y + bounds.height - (pixels.y as f32 + pixels.height as f32);
+
+    let [top_left, top_right, bottom_right, bottom_left] = fill
+        .radius
+        .map(|radius| radius * transformation.scale_factor());
+
+    pixels.width > 0
+        && pixels.height > 0
+        && left.min(top).min(right).min(bottom) >= inset
+        && left.max(top) >= top_left
+        && right.max(top) >= top_right
+        && right.max(bottom) >= bottom_right
+        && left.max(bottom) >= bottom_left
+}
+
+fn fill_pixels(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    area: Rectangle<u32>,
+    color: Color,
+) {
+    // Nothing to blend
+    if color.a == 0.0 {
+        return;
+    }
+
+    let Some(area) = tiny_skia::Rect::from_xywh(
+        area.x as f32,
+        area.y as f32,
+        area.width as f32,
+        area.height as f32,
+    ) else {
+        return;
+    };
+
+    pixels.fill_rect(
+        area,
+        &tiny_skia::Paint {
+            shader: tiny_skia::Shader::SolidColor(into_color(color)),
+            anti_alias: false,
+            ..tiny_skia::Paint::default()
+        },
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 pub fn into_color(color: Color) -> tiny_skia::Color {
