@@ -2,6 +2,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 pub mod window;
 
+mod clip;
 mod engine;
 mod layer;
 mod primitive;
@@ -28,6 +29,7 @@ pub use settings::Settings;
 #[cfg(feature = "geometry")]
 pub use geometry::Geometry;
 
+use crate::clip::ClipMask;
 use crate::core::renderer;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation,
@@ -64,6 +66,10 @@ impl Renderer {
         self.layers.as_slice()
     }
 
+    /// Draws the damaged areas.
+    ///
+    /// The clip mask must have the size of the pixels and be empty. It is empty again
+    /// afterwards.
     pub fn draw(
         &mut self,
         pixels: &mut tiny_skia::PixmapMut<'_>,
@@ -75,6 +81,8 @@ impl Renderer {
         let scale_factor = viewport.scale_factor() as f32;
 
         self.layers.flush();
+
+        let mut clip_mask = ClipMask::new(clip_mask);
 
         for &damage_bounds in damage {
             let damage_bounds = damage_bounds * scale_factor;
@@ -111,8 +119,6 @@ impl Renderer {
                     continue;
                 };
 
-                engine::adjust_clip_mask(clip_mask, layer_bounds);
-
                 if !layer.quads.is_empty() {
                     let render_span = debug::render(debug::Primitive::Quad);
                     for (quad, background) in &layer.quads {
@@ -121,7 +127,7 @@ impl Renderer {
                             background,
                             Transformation::scale(scale_factor),
                             pixels,
-                            clip_mask,
+                            &mut clip_mask,
                             layer_bounds,
                         );
                     }
@@ -139,20 +145,16 @@ impl Renderer {
                             continue;
                         };
 
-                        engine::adjust_clip_mask(clip_mask, group_bounds);
-
                         for primitive in group.as_slice() {
                             self.engine.draw_primitive(
                                 primitive,
                                 Transformation::scale(scale_factor)
                                     * group.transformation(),
                                 pixels,
-                                clip_mask,
+                                &mut clip_mask,
                                 group_bounds,
                             );
                         }
-
-                        engine::adjust_clip_mask(clip_mask, layer_bounds);
                     }
 
                     render_span.finish();
@@ -166,7 +168,7 @@ impl Renderer {
                             image,
                             Transformation::scale(scale_factor),
                             pixels,
-                            clip_mask,
+                            &mut clip_mask,
                             layer_bounds,
                         );
                     }
@@ -184,7 +186,7 @@ impl Renderer {
                                 Transformation::scale(scale_factor)
                                     * group.transformation(),
                                 pixels,
-                                clip_mask,
+                                &mut clip_mask,
                                 layer_bounds,
                             );
                         }
