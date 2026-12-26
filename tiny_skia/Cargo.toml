@@ -35,3 +35,7 @@ tiny-skia.workspace = true
 
 resvg.workspace = true
 resvg.optional = true
+
+[[test]]
+name = "partial_redraw"
+required-features = ["image", "svg"]

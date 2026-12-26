@@ -625,17 +625,18 @@ impl Engine {
         _clip_mask: &mut ClipMask<'_>,
         _clip_bounds: Rectangle,
     ) {
+        // A picture may turn, and starts at a whole pixel
+        let _area = (image.bounds() * _transformation).expand(1.0);
+
         match image {
             #[cfg(feature = "image")]
             Image::Raster { image, bounds, .. } => {
                 let physical_bounds = *bounds * _transformation;
 
-                if !_clip_bounds.intersects(&physical_bounds) {
+                let Some(clip_mask) = _clip_mask.cut(_area, _clip_bounds)
+                else {
                     return;
-                }
-
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then(|| _clip_mask.set(_clip_bounds));
+                };
 
                 let center = physical_bounds.center();
                 let radians = f32::from(image.rotation);
@@ -661,12 +662,10 @@ impl Engine {
             Image::Vector { svg, bounds, .. } => {
                 let physical_bounds = *bounds * _transformation;
 
-                if !_clip_bounds.intersects(&physical_bounds) {
+                let Some(clip_mask) = _clip_mask.cut(_area, _clip_bounds)
+                else {
                     return;
-                }
-
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then(|| _clip_mask.set(_clip_bounds));
+                };
 
                 let center = physical_bounds.center();
                 let radians = f32::from(svg.rotation);
